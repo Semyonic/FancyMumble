@@ -64,11 +64,14 @@ jobs:
 
       # --config is the CLI's documented merge; run 2 showed TAURI_CONFIG was
       # not applied (the build still asked for the updater signing key).
+      # Empty updater endpoints: Deck builds must not offer upstream releases
+      # (spec 7); the updater then fails to build and the app skips the check.
+      # updater::tests::deck_build_has_no_update_endpoints reads this line.
       - name: Build AppImage
         working-directory: crates/mumble-tauri
         run: >-
           cargo tauri build --bundles appimage
-          --config '{"bundle":{"createUpdaterArtifacts":false,"resources":["signal-bridge/*.so"]}}'
+          --config '{"bundle":{"createUpdaterArtifacts":false,"resources":["signal-bridge/*.so"]},"plugins":{"updater":{"endpoints":[]}}}'
 
       - name: Upload AppImage
         uses: actions/upload-artifact@v4

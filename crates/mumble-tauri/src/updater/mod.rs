@@ -111,3 +111,24 @@ fn spawn_startup_check(app: tauri::AppHandle) {
         }
     }));
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unwrap is acceptable in test code")]
+mod tests {
+    /// The `--config` override the Deck build workflow passes to `cargo tauri build`.
+    fn deck_build_config() -> serde_json::Value {
+        let workflow = include_str!("../../../../.github/workflows/deck-appimage.yml");
+        let start = workflow.find("--config '").unwrap() + "--config '".len();
+        let end = start + workflow[start..].find('\'').unwrap();
+        serde_json::from_str(&workflow[start..end]).unwrap()
+    }
+
+    /// Spec 7: Deck builds must not offer upstream releases through the
+    /// in-app updater. With no endpoints `app.updater()` fails, and the
+    /// startup check only logs that.
+    #[test]
+    fn deck_build_has_no_update_endpoints() {
+        let config = deck_build_config();
+        assert_eq!(config["plugins"]["updater"]["endpoints"], serde_json::json!([]));
+    }
+}
