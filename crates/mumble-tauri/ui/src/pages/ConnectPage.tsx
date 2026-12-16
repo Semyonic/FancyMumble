@@ -7,7 +7,7 @@ import {
   addServer,
   removeServer,
   updateServer,
-  getServerPassword,
+  resolveServerPassword,
   setServerPassword,
 } from "../serverStorage";
 import { getPreferences } from "../preferencesStorage";
@@ -206,17 +206,7 @@ export default function ConnectPage() {
 
   const handleQuickConnect = async (server: SavedServer) => {
     setConnectingServerId(server.id);
-    let storedPw = await getServerPassword(server.id);
-    if (!storedPw) {
-      const sibling = savedServers.find(
-        (s) =>
-          s.id !== server.id &&
-          s.host === server.host &&
-          s.port === server.port &&
-          s.username === server.username,
-      );
-      if (sibling) storedPw = await getServerPassword(sibling.id);
-    }
+    const storedPw = await resolveServerPassword(server, savedServers);
     await connect(server.host, server.port, server.username, server.cert_label, storedPw);
   };
 

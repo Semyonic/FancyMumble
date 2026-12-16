@@ -2,7 +2,9 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { Routes, Route, useNavigate, Navigate } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { initEventListeners, useAppStore } from "./store";
+import { registerDeckConnectListener } from "./deck/deckConnect";
 import { getPreferences, getSavedAudioSettings, isFirstRun, getNotificationSounds } from "./preferencesStorage";
 import { setKlipyApiKey } from "./components/chat/gif/klipyConfig";
 import { loadShortcuts, applyAllGlobalShortcuts } from "./pages/settings/shortcutHelpers";
@@ -287,6 +289,22 @@ function MainApp() {
       unlisteners.forEach((fn) => fn());
     };
   }, [navigate]);
+
+  // Steam Deck plugin: connect requests arrive as a Tauri event. Main window
+  // only, so popout windows never start a second connect.
+  useEffect(() => {
+    if (getCurrentWindow().label !== "main") return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    registerDeckConnectListener().then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   // Translation helper: the popout pushes its currently-edited language
   // (and the in-progress bundle for custom languages) on every change so

@@ -77,6 +77,27 @@ export async function getServerPassword(serverId: string): Promise<string | null
   return map[serverId] ?? null;
 }
 
+/**
+ * Password to use for `server`: its own stored password, else the one stored
+ * for a sibling entry with the same host, port and username.
+ */
+export async function resolveServerPassword(
+  server: SavedServer,
+  servers: SavedServer[],
+  lookup: (serverId: string) => Promise<string | null> = getServerPassword,
+): Promise<string | null> {
+  const own = await lookup(server.id);
+  if (own) return own;
+  const sibling = servers.find(
+    (s) =>
+      s.id !== server.id &&
+      s.host === server.host &&
+      s.port === server.port &&
+      s.username === server.username,
+  );
+  return sibling ? lookup(sibling.id) : null;
+}
+
 /** Save a password for a server. Pass null to remove it. */
 export async function setServerPassword(serverId: string, password: string | null): Promise<void> {
   const store = await getPasswordStore();
