@@ -5,7 +5,8 @@
 //! - Provides quick-action IPC via a Unix domain socket so `.desktop` actions
 //!   (Mute, Deafen, Disconnect) can reach the running instance.
 
-use std::io::{Read, Write};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 
@@ -246,29 +247,12 @@ pub fn try_send_quick_action() -> bool {
     true
 }
 
-/// Read a single incoming connection and dispatch the action it carries.
-///
-/// Returns `true` to keep listening, `false` to stop.
-fn handle_incoming(
-    app_handle: &tauri::AppHandle,
-    stream: std::io::Result<UnixStream>,
-) -> bool {
-    let mut s = match stream {
-        Ok(s) => s,
-        Err(e) => {
-            warn!("Quick-action listener error: {e}");
-            return false;
-        }
-    };
-    let mut buf = String::with_capacity(16);
-    let action = s
-        .read_to_string(&mut buf)
-        .ok()
-        .and_then(|_| QuickAction::from_str(&buf));
-    if let Some(action) = action {
-        dispatch_action(app_handle, action);
+/// Run a legacy action word from the control channel.
+fn run_legacy_action(app_handle: &tauri::AppHandle, word: &str) {
+    match QuickAction::from_str(word) {
+        Some(action) => dispatch_action(app_handle, action),
+        None => warn!("Unknown quick action received: {word:?}"),
     }
-    true
 }
 
 /// Start the background listener that receives quick-action commands
@@ -290,19 +274,13 @@ pub fn start_action_listener(app_handle: tauri::AppHandle) {
         }
     };
 
-    info!("Quick-action listener started on {}", path.display());
+    // Only this user may drive the app (the runtime dir is 0700 as well).
+    if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+        warn!("Failed to set quick-action socket permissions: {e}");
+    }
 
-    drop(
-        std::thread::Builder::new()
-            .name("gnome-action-listener".into())
-            .spawn(move || {
-                for stream in listener.incoming() {
-                    if !handle_incoming(&app_handle, stream) {
-                        break;
-                    }
-                }
-            }),
-    );
+    info!("Quick-action and control listener started on {}", path.display());
+    crate::control::app::start(app_handle, listener, run_legacy_action);
 }
 
 /// Execute a quick action on the running `AppState`.

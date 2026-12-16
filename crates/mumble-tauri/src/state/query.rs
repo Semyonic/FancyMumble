@@ -6,6 +6,14 @@ use super::types::*;
 use super::AppState;
 
 impl AppState {
+    /// Sessions whose voice is being received right now.
+    pub fn talking_sessions(&self) -> Vec<u32> {
+        self.inner.snapshot()
+            .lock()
+            .map(|s| s.audio.talking_sessions.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
     pub fn status(&self) -> ConnectionStatus {
         self.inner.snapshot()
             .lock()
