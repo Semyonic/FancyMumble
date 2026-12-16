@@ -477,6 +477,15 @@ another node, not only another port (relevant to S9).
 | # | Date | Mode | Result | Evidence |
 |---|---|---|---|---|
 | S1 | 2026-12-16 | Desktop | Pass: starts and connects | Owner observed: opened from the file manager, connected to the server, no error seen. Two-way voice is checked in S2. The store wrote `servers.json`, `passwords.json`, `preferences.json` and `identities/` to `~/.local/share/com.fancymumble.app/`; `~/.config/com.fancymumble.app/` holds only `.window-state.json`, which confirms the preferences-path finding in section 3. The app installed `~/.local/share/applications/com.fancymumble.app.desktop`. No log directory is written by default. |
+| S2, GUI route | 2026-12-16 | Game | Pass: two-way voice during play | Owner observed. FancyMumble ran as a non-Steam shortcut (AppId 2799873301) while a Proton game ran (LEGO Star Wars: The Skywalker Saga, AppId 920210). Streams appear as "PipeWire ALSA [mumble-tauri]" (pipewire-alsa); stream-restore key `source-output-by-application-name:PipeWire ALSA [mumble-tauri]`. Cost as RES and %CPU of one core: UI visible, no game: 608 MiB, 26.4%; UI hidden during shader pre-compile: 623 MiB, 7.0%; during play: 623 MiB, 15.8% (mumble-tauri 244 MiB, 8.0%; WebKitWebProcess 287 MiB, 7.6%; WebKitNetworkProcess 92 MiB, 0.2%). Notification check skipped by the owner. |
+| S6 | 2026-12-16 | Game | Skipped by the owner | Focus stealing stays expected from the code (`desktop.rs:335-337`); headless does not call `set_focus` (6.2). |
+
+Other findings:
+
+- The desktop entry the app installs points at the temporary AppImage mount
+  (`Exec=/tmp/.mount_FancyM…/usr/bin/mumble-tauri`), so the entry and its
+  quick actions break once the app exits. The binary inside the AppImage is
+  `mumble-tauri`.
 
 ## 9. Risks
 
