@@ -1,0 +1,75 @@
+# Steam Deck build: Linux x86_64 AppImage for the fork's Deck branch.
+# Separate from ci.yml. Unsigned, no updater artifacts, so no secrets are needed.
+name: Deck AppImage
+
+on:
+  push:
+    branches: [feat/steam-deck-voice]
+    paths-ignore:
+      - "decky-plugin/**"
+      - "docs/**"
+      - "spike/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+jobs:
+  appimage:
+    name: Linux AppImage (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: deck-appimage
+          workspaces: |
+            .
+            crates/signal-bridge
+
+      - name: Install Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/mumble-tauri/ui/package-lock.json
+
+      - name: Install Linux system dependencies
+        uses: awalsh128/cache-apt-pkgs-action@v1
+        with:
+          packages: libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev protobuf-compiler
+          version: 1.0
+
+      - name: Install npm dependencies
+        working-directory: crates/mumble-tauri/ui
+        run: npm ci
+
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
+
+      - name: Build AppImage
+        working-directory: crates/mumble-tauri
+        env:
+          TAURI_CONFIG: '{"bundle":{"createUpdaterArtifacts":false,"resources":["signal-bridge/*.so"]}}'
+        run: cargo tauri build --bundles appimage
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: fancymumble-deck-appimage
+          path: target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 7
