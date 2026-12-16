@@ -148,6 +148,10 @@ audio-routing issues handled below.
 6. The Deck is reachable over SSH (host and user supplied when the spike
    starts).
 7. Fork only, no upstream PR. Existing changes must not be lost.
+8. (2026-12-16, after the spike's S3) Voice activation only; push-to-talk is
+   out of scope.
+9. (2026-12-16) Fast route first: v1 runs the existing GUI build in the
+   background and adds the control channel (6.9). Headless (6.2) is deferred.
 
 ## 6. Design
 
@@ -412,6 +416,33 @@ State: `mode` (`vad` or `ptt`), `muted` and `deafened` (the user's intent),
   hash get a session-only volume.
 - Headless never writes the desktop store files (`servers.json`,
   `passwords.json`, `preferences.json`).
+
+### 6.9 v1 scope (owner decisions 8 and 9)
+
+v1 overrides the sections above where they differ:
+
+- Deferred: headless mode (6.2), profiles, mic choice and echo cancellation
+  (6.7), `deck.json` (6.8), per-user volumes and level sliders. Dropped: PTT
+  (6.3 PTT rows, the PTT listener in 6.6, S8's PTT part). Transmit mode stays
+  whatever the user set on the desktop; voice activation is expected.
+- Launch flag `--background` (Linux only): the main window is never shown.
+  Skipped: updater init and its delayed show, the `.desktop` install, the
+  quick-action `set_focus`, desktop notifications. The webview and all UI
+  logic (voice lifecycle, reconnect, voice activation) run as today. Measured
+  cost while gaming: about 620 MiB RSS and 16% of one core (S2).
+- IPC: 6.4 framing on the existing socket, legacy bare words kept. v1
+  commands: `hello`, `snapshot`, `subscribe`, `list_servers`,
+  `connect {server_id}`, `disconnect`, `set_self_mute {muted}`,
+  `set_self_deaf {deafened}`, `join_channel {channel_id}`. `connect` is handed
+  to the UI's own connect flow (stored password, identity, voice enable,
+  reconnect) through a Tauri event; the result arrives as events.
+- Service: the unit from 6.5 with `ExecStart=<AppImage> --background` and
+  `Environment=DISPLAY=:0` (S2 unit route). The bridge's subprocesses use the
+  environment found in S5.
+- Panel: service on/off, server picker with Connect and Disconnect, Mute and
+  Deafen, the channel tree with users (talking, muted) and Join.
+- Not in v1: the Game Mode tie (S4). Stopping the service before switching to
+  Desktop Mode is the user's job, from the panel.
 
 ## 7. Development loop
 
