@@ -1,0 +1,14 @@
+{
+  "name": "FancyMumble",
+  "author": "FancyMumble contributors",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": [
+      "voice",
+      "mumble"
+    ],
+    "description": "Voice chat with FancyMumble while you play.",
+    "image": ""
+  }
+}
