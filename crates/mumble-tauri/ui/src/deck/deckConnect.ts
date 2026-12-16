@@ -18,3 +18,13 @@ export function registerDeckConnectListener(): Promise<UnlistenFn> {
     if (!known) console.warn(`deck-connect: unknown server id ${event.payload.serverId}`);
   });
 }
+
+/** Emitted by the backend when the Steam Deck plugin asks to disconnect. */
+export const DECK_DISCONNECT_EVENT = "deck-disconnect";
+
+/** Run the normal disconnect flow, so auto-reconnect treats it as manual. */
+export function registerDeckDisconnectListener(): Promise<UnlistenFn> {
+  return listen(DECK_DISCONNECT_EVENT, () => {
+    void useAppStore.getState().disconnect();
+  });
+}

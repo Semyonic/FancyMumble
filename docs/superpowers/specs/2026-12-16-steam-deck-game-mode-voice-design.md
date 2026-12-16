@@ -435,7 +435,9 @@ v1 overrides the sections above where they differ:
   `connect {server_id}`, `disconnect`, `set_self_mute {muted}`,
   `set_self_deaf {deafened}`, `join_channel {channel_id}`. `connect` is handed
   to the UI's own connect flow (stored password, identity, voice enable,
-  reconnect) through a Tauri event; the result arrives as events.
+  reconnect) through a Tauri event (`deck-connect`); the result arrives as
+  events. `disconnect` goes through the UI's disconnect flow the same way
+  (`deck-disconnect`), so the UI's auto-reconnect treats it as manual.
 - Service: the unit from 6.5 with `ExecStart=<AppImage> --background` and
   `Environment=DISPLAY=:0` (S2 unit route). The bridge's subprocesses use the
   environment found in S5.

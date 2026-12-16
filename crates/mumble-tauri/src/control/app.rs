@@ -1,5 +1,5 @@
 //! Connects the control channel to the running app: requests call
-//! `AppState`, `connect` hands a saved server to the UI's own connect flow,
+//! `AppState`, `connect` and `disconnect` go through the UI's own flows,
 //! and selected Tauri events are forwarded to subscribed clients.
 
 use std::collections::HashSet;
@@ -31,6 +31,10 @@ const FORWARDED_EVENTS: [&str; 8] = [
 
 /// The UI runs its own connect flow (password, identity, voice) on this event.
 const DECK_CONNECT_EVENT: &str = "deck-connect";
+
+/// The UI runs its own disconnect flow on this event, so its auto-reconnect
+/// treats the disconnect as manual.
+const DECK_DISCONNECT_EVENT: &str = "deck-disconnect";
 
 /// Runs a legacy action word (`mute`, `deafen`, `disconnect`).
 pub(crate) type LegacyFn = fn(&tauri::AppHandle, &str);
@@ -72,7 +76,7 @@ impl Handler for AppHandler {
             Request::Subscribe => Ok(json!({})),
             Request::ListServers => Ok(json!(self.servers())),
             Request::Connect { server_id } => self.connect(&server_id),
-            Request::Disconnect => block(state.disconnect()),
+            Request::Disconnect => self.dispatch(DECK_DISCONNECT_EVENT, json!({})),
             Request::SetSelfMute { muted } => {
                 run_step(&state, mute_step(state.voice_state(), muted))
             }
@@ -99,9 +103,12 @@ impl AppHandler {
         if !self.servers().iter().any(|s| s.id == server_id) {
             return Err(format!("unknown server id: {server_id}"));
         }
-        self.app
-            .emit(DECK_CONNECT_EVENT, json!({ "serverId": server_id }))
-            .map_err(|e| e.to_string())?;
+        self.dispatch(DECK_CONNECT_EVENT, json!({ "serverId": server_id }))
+    }
+
+    /// Hand a request to the UI's own flow through a Tauri event.
+    fn dispatch(&self, event: &str, payload: Value) -> Result<Value, String> {
+        self.app.emit(event, payload).map_err(|e| e.to_string())?;
         Ok(json!({ "dispatched": true }))
     }
 }
