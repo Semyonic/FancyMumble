@@ -34,3 +34,23 @@ Plan: `docs/superpowers/plans/2026-12-16-steam-deck-v1-fast-route.md`. Final rev
 - deep link (lib.rs:541-543) and tray (tray.rs:92,223) can still show the main window in background mode.
 - socket falls back to /tmp without XDG_RUNTIME_DIR and chmod 0600 runs after bind (desktop.rs:80); the plugin never bridges there anyway.
 - unit_text escapes only %; a path with a quote, backslash, $ or newline breaks the unit; only reachable by editing settings.json (main.py:28-35).
+
+## Phase 0 spike plan rulings
+
+Plan: `docs/superpowers/plans/2026-12-16-steam-deck-phase0-spike.md`. Copied from its execution ledger in order.
+
+- Setup: Ruling: workspace = existing checkout on branch feat/steam-deck-voice (not main), no new worktree -- plan commits only the spec; owner's untracked files stay untouched here -- cost if wrong: a stray file in this checkout's status (spike/ is self-ignored, removed in Task 8).
+- Setup: Ruling: TDD not applied -- spike is throwaway by the approved spec (section 8) and plan Scope; no production code; each step is gated by its Expected line and the evidence recorded in spec 8.1 -- cost if wrong: none for production code.
+- Setup: Ruling: task-done test command per task = grep that spec 8.1 records the task's check ids -- the plan names no test command -- cost if wrong: weak gate; the evidence itself is in 8.1.
+- Setup: Ruling: spike/ is ignored by a self-ignoring spike/.gitignore ("*") instead of .git/info/exclude -- the harness protects .git/ against agent writes; this touches no tracked file and leaves with rm -rf spike/ -- cost if wrong: none.
+- Setup: Ruling: Fable reviews at two decision points (after Task 5 on the S1-S4 re-plan triggers; final whole-branch review) -- owner chose "sen yurut" after the offer "ben yurutürüm, Fable karar noktalarinda bakar" -- cost if wrong: two Fable review runs.
+- Task 1: Ruling: S1 two-way voice not checked (owner closed the app after connecting); folded into Task 2 Step 2 -- spec S1 pass = starts without errors -- cost if wrong: a Desktop-only voice failure shows up only in Task 5 Step 4.
+- Task 1: Ruling: S1 errors judged from the owner's observation -- the app writes no log files by default -- cost if wrong: a silent GTK/WebKit warning goes unrecorded (Task 3's journal captures stderr for the unit route).
+- Task 1: Ruling: Game Mode signature captured first (Deck was in Game Mode), AppImage installed before the switch -- same commands, saves one mode switch -- cost if wrong: none.
+- Task 2: Ruling: Steps 4 (notification) and 5 (S6 socket mute) skipped at the owner's request ("buralari gec") -- focus stealing is known from desktop.rs:335-337 and headless drops set_focus and notifications (spec 6.2) -- cost if wrong: an unexpected Game Mode notification overlay goes unmeasured until Plan 2 acceptance.
+- Task 2: Ruling: cost "after quitting the game" replaced by the no-game samples taken before play (UI visible; UI hidden during shader pre-compile) -- same processes, saves a game restart -- cost if wrong: the hidden-UI no-game sample includes shader pre-compile noise on other processes, not on the measured ones.
+- Task 3: Ruling: focus observation for the unit-started GUI was made over the Steam UI, not a running game (the game had closed with FancyMumble) -- headless creates no window, so the result only needs "no window appears" -- cost if wrong: a GUI window could still take focus from a running game.
+- Task 4: Ruling: S3 run 1 logged 0 button events. @decky/ui 4.11 types RegisterForControllerInputMessages as (controllerIndex, gamepadButton, isButtonPressed), not an array of {nA,bS}; the spike read arg 0 (a number) as the array. Fixed the spike frontend to accept both shapes, record the arg types once, and log callable errors as nA=-2; reinstall with cp -rT (plain cp -r would nest into the existing dir) and repeat Step 9. Cost if wrong: one more owner reinstall.
+- Task 4: Ruling: owner dropped PTT (uses voice activation) and asked to skip the button test; S3 recorded as skipped by the owner, not re-run. Cost if wrong: back-button ids stay unverified on device (only matters if PTT returns).
+- Plan 1: Ruling: Tasks 5 (S4), 6 (S8-S10) and 7 (S7) deferred by owner decisions 8 and 9 (voice activation only; fast route, spec 6.9). Cost if wrong: Game Mode tie, suspend, headset switching, Bluetooth and speaker echo stay unmeasured until v1 acceptance or later.
+- Plan 1: Ruling: Task 8 (evaluation and Deck cleanup) folded into the v1 plan's Task 7 Step 4. The planned Fable re-plan review after Task 5 was superseded by the owner's direct decision; the final whole-branch review moves to the end of the v1 plan. Cost if wrong: spike files stay on the Deck until then.
