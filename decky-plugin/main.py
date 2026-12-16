@@ -93,8 +93,9 @@ class ControlClient:
                 await self._on_event("bridge-connected", None)
                 async for raw in reader:
                     self._dispatch(raw)
-            except (OSError, ValueError) as e:
-                decky.logger.info(f"control connection ended: {e}")
+            except Exception as e:
+                # Any failure ends this connection, never the bridge: it reconnects below.
+                decky.logger.info(f"control connection ended: {e!r}")
             finally:
                 self._writer = None
                 for fut in self._pending.values():
@@ -102,7 +103,10 @@ class ControlClient:
                         fut.set_exception(ConnectionError("FancyMumble closed the connection"))
                 self._pending.clear()
                 writer.close()
-            await self._on_event("bridge-disconnected", None)
+            try:
+                await self._on_event("bridge-disconnected", None)
+            except Exception as e:
+                decky.logger.info(f"bridge-disconnected not delivered: {e!r}")
             await asyncio.sleep(RECONNECT_DELAY_S)
 
     async def request(self, cmd: str, args: dict | None = None):
@@ -131,6 +135,8 @@ class ControlClient:
         try:
             msg = json.loads(raw)
         except ValueError:
+            return
+        if not isinstance(msg, dict):
             return
         if "event" in msg:
             asyncio.get_running_loop().create_task(self._on_event(msg["event"], msg.get("data")))

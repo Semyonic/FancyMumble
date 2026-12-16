@@ -8,6 +8,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # main.py imports the loader's `decky` module; a stub is enough here.
 _decky = types.ModuleType("decky")
@@ -97,6 +98,68 @@ class ControlClientTest(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 server.close()
                 await server.wait_closed()
+
+    async def _run_against(self, on_subscribe: bytes, on_event):
+        """Serve `on_subscribe` after each subscribe; return (task, cleanup)."""
+        d = tempfile.TemporaryDirectory()
+        path = str(Path(d.name) / "s.sock")
+
+        async def handle(reader, writer):
+            async for raw in reader:
+                msg = json.loads(raw)
+                writer.write((json.dumps({"id": msg["id"], "ok": True, "result": {}}) + "\n").encode())
+                if msg["cmd"] == "subscribe":
+                    writer.write(on_subscribe)
+                await writer.drain()
+
+        server = await asyncio.start_unix_server(handle, path)
+        task = asyncio.create_task(main.ControlClient(path, on_event).run())
+
+        async def cleanup():
+            task.cancel()
+            server.close()
+            await server.wait_closed()
+            d.cleanup()
+
+        return task, cleanup
+
+    async def test_failed_emit_does_not_end_the_bridge(self):
+        events = []
+
+        async def on_event(name, data):
+            if not events:
+                events.append(("raised", name))
+                raise RuntimeError("frontend gone")
+            events.append((name, data))
+
+        with mock.patch.object(main, "RECONNECT_DELAY_S", 0.01):
+            _, cleanup = await self._run_against(b'{"event":"user-talking","data":[3,true]}\n', on_event)
+            try:
+                for _ in range(200):
+                    if ("user-talking", [3, True]) in events:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertIn(("user-talking", [3, True]), events)
+            finally:
+                await cleanup()
+
+    async def test_non_object_line_is_ignored(self):
+        events = []
+
+        async def on_event(name, data):
+            events.append((name, data))
+
+        with mock.patch.object(main, "RECONNECT_DELAY_S", 0.01):
+            _, cleanup = await self._run_against(b'5\n{"event":"user-talking","data":[3,true]}\n', on_event)
+            try:
+                for _ in range(200):
+                    if ("user-talking", [3, True]) in events:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertIn(("user-talking", [3, True]), events)
+                self.assertNotIn(("bridge-disconnected", None), events)
+            finally:
+                await cleanup()
 
     async def test_request_without_connection_fails_fast(self):
         client = main.ControlClient("/nonexistent/s.sock", None)
