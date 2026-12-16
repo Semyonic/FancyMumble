@@ -454,6 +454,30 @@ Re-plan before production code if: S1 or S2 fail in ways that point at
 GTK/WebKit (consider approach 2), S3 fails (PTT needs another input path), or
 S4 finds no way to tie the service to Game Mode.
 
+### 8.1 Spike results
+
+Device: Steam Deck on SteamOS 3.9.8 (build 20261208.2), kernel
+7.2.15-valve1, glibc 2.43, PipeWire 1.6.8, WirePlumber 0.5.18, Decky Loader
+v3.3.1 with 18 plugins (`~/homebrew/plugins` is owned by root). User `deck`,
+uid 1000, `Linger=no`. Present: `python3`, `socat`, `rsync`, `curl`, `pactl`,
+`wpctl`, `systemd-run`; missing: `nc`. AppImage: upstream v0.4.0-beta.208,
+size and sha256 match the release digest.
+
+Mode signature: Game Mode runs `gamescope-wl` and `start-gamescope` (120
+active user units); Desktop Mode runs `kwin_wayland` and `plasmashell` (148
+active user units) and no `gamescope-wl`.
+
+Audio baseline (Desktop Mode): default sink "Audio Coprocessor Speaker";
+default source
+`alsa_loopback_device.alsa_input.pci-0000_04_00.5-platform-nau8821-max.HiFi__Internal_Mic__source`.
+Speaker and headphones are separate sink nodes (`…HiFi__Speaker__sink`,
+`…HiFi__Headphones__sink`), so plugging a headset can move playback to
+another node, not only another port (relevant to S9).
+
+| # | Date | Mode | Result | Evidence |
+|---|---|---|---|---|
+| S1 | 2026-12-16 | Desktop | Pass: starts and connects | Owner observed: opened from the file manager, connected to the server, no error seen. Two-way voice is checked in S2. The store wrote `servers.json`, `passwords.json`, `preferences.json` and `identities/` to `~/.local/share/com.fancymumble.app/`; `~/.config/com.fancymumble.app/` holds only `.window-state.json`, which confirms the preferences-path finding in section 3. The app installed `~/.local/share/applications/com.fancymumble.app.desktop`. No log directory is written by default. |
+
 ## 9. Risks
 
 | Risk | Likelihood | Mitigation or check |
