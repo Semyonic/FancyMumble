@@ -47,6 +47,8 @@ pub(crate) mod commands;
 pub(crate) mod logging;
 pub mod platform;
 mod state;
+#[cfg(all(unix, not(target_os = "android")))]
+mod control;
 #[cfg(not(target_os = "android"))]
 mod updater;
 
