@@ -62,11 +62,13 @@ jobs:
         with:
           tool: tauri-cli
 
+      # --config is the CLI's documented merge; run 2 showed TAURI_CONFIG was
+      # not applied (the build still asked for the updater signing key).
       - name: Build AppImage
         working-directory: crates/mumble-tauri
-        env:
-          TAURI_CONFIG: '{"bundle":{"createUpdaterArtifacts":false,"resources":["signal-bridge/*.so"]}}'
-        run: cargo tauri build --bundles appimage
+        run: >-
+          cargo tauri build --bundles appimage
+          --config '{"bundle":{"createUpdaterArtifacts":false,"resources":["signal-bridge/*.so"]}}'
 
       - name: Upload AppImage
         uses: actions/upload-artifact@v4
