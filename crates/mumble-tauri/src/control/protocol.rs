@@ -134,6 +134,7 @@ pub fn saved_servers(store_json: &str) -> Vec<ServerSummary> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unwrap is acceptable in test code")]
 mod tests {
     use super::*;
     use crate::state::VoiceState;

@@ -170,7 +170,10 @@ pub fn background_mode() -> bool {
 }
 
 /// Whether `args` contains the `--background` flag.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only Linux reads the flag; tests cover it everywhere")
+)]
 pub(crate) fn has_background_flag<I: IntoIterator<Item = String>>(args: I) -> bool {
     args.into_iter().any(|a| a == "--background")
 }
