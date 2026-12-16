@@ -72,7 +72,9 @@ impl PlatformHooks for LinuxPlatform {
     }
 
     fn setup(handle: tauri::AppHandle) {
-        linux::desktop::install_desktop_entry();
+        if !background_mode() {
+            linux::desktop::install_desktop_entry();
+        }
         linux::desktop::start_action_listener(handle);
     }
 
@@ -150,4 +152,45 @@ pub fn setup(handle: tauri::AppHandle) {
 /// Calls [`PlatformHooks::teardown`] for the active platform.
 pub fn teardown() {
     <Active as PlatformHooks>::teardown();
+}
+
+/// True when the app was started with `--background` (Linux only): the main
+/// window is never shown and nothing takes focus. The Steam Deck service uses
+/// it; every other launch behaves as before.
+pub fn background_mode() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static BACKGROUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *BACKGROUND.get_or_init(|| has_background_flag(std::env::args()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Whether `args` contains the `--background` flag.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn has_background_flag<I: IntoIterator<Item = String>>(args: I) -> bool {
+    args.into_iter().any(|a| a == "--background")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_background_flag;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn has_background_flag_detects_flag() {
+        assert!(has_background_flag(args(&["app", "--background"])));
+    }
+
+    #[test]
+    fn has_background_flag_ignores_other_args() {
+        assert!(!has_background_flag(args(&["app", "--action", "mute"])));
+        assert!(!has_background_flag(args(&["app"])));
+    }
 }

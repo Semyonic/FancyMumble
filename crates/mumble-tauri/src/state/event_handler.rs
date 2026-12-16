@@ -70,6 +70,9 @@ impl EventEmitter for TauriEmitter {
         icon: Option<&[u8]>,
         channel_id: Option<u32>,
     ) {
+        if crate::platform::background_mode() {
+            return;
+        }
         // On Android, route through our ConnectionServicePlugin so we can
         // decode the sender avatar as a Bitmap for the notification large-icon.
         #[cfg(target_os = "android")]

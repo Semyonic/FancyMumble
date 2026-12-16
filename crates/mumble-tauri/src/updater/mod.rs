@@ -40,7 +40,11 @@ pub(crate) fn register_plugins(builder: tauri::Builder<Wry>) -> tauri::Builder<W
 pub(crate) fn init(app: &tauri::AppHandle) {
     let _ = app.manage(UpdaterState::default());
     load_persisted_prefs(app);
-    spawn_startup_check(app.clone());
+    // The Deck service (`--background`) never shows a window, and the
+    // startup check always ends by showing one.
+    if !crate::platform::background_mode() {
+        spawn_startup_check(app.clone());
+    }
 }
 
 /// Read `preferences.json` (written by `@tauri-apps/plugin-store`) and

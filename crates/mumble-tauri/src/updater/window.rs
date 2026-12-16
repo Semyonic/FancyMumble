@@ -16,6 +16,9 @@ const UPDATER_WINDOW_HEIGHT: f64 = 720.0;
 /// window starts hidden in `tauri.conf.json` so the updater can decide
 /// whether the app should appear on launch.
 pub(crate) fn show_main_window(app: &tauri::AppHandle) {
+    if crate::platform::background_mode() {
+        return;
+    }
     let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
         tracing::warn!("show_main_window: main window not found");
         return;

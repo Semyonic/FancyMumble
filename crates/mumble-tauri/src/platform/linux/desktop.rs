@@ -331,9 +331,12 @@ fn dispatch_action(app_handle: &tauri::AppHandle, action: QuickAction) {
             warn!("Quick action {action:?} failed: {e}");
         }
 
-        // Bring the window to front so the user sees the effect.
-        if let Some(window) = handle.get_webview_window("main") {
-            let _ = window.set_focus();
+        // Bring the window to front so the user sees the effect, except in
+        // background mode, where focus belongs to the running game.
+        if !crate::platform::background_mode() {
+            if let Some(window) = handle.get_webview_window("main") {
+                let _ = window.set_focus();
+            }
         }
     }));
 }
