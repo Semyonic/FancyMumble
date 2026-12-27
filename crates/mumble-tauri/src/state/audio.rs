@@ -256,10 +256,16 @@ mod voice_pipeline {
                 speaker_buffers,
                 speaker_volumes,
             )?;
-            mixing_playback.set_echo_canceller(self.inner.snapshot().lock().map_err(|e| e.to_string())?.audio.echo.clone());
+            let session = self.inner.snapshot();
+            mixing_playback.set_echo_canceller(session.lock().map_err(|e| e.to_string())?.audio.echo.clone());
             mixing_playback
                 .start()
                 .map_err(|e| format!("Playback start: {e}"))?;
+            // Playback belongs to the connection whose canceller it feeds.
+            if !Arc::ptr_eq(&session, &self.inner.snapshot()) {
+                let _ = mixing_playback.stop();
+                return Err("The connection changed while the speakers were opening".into());
+            }
 
             {
                 let __session = self.inner.snapshot();
@@ -575,10 +581,16 @@ mod voice_pipeline {
                 speaker_buffers,
                 speaker_volumes,
             )?;
-            mixing_playback.set_echo_canceller(self.inner.snapshot().lock().map_err(|e| e.to_string())?.audio.echo.clone());
+            let session = self.inner.snapshot();
+            mixing_playback.set_echo_canceller(session.lock().map_err(|e| e.to_string())?.audio.echo.clone());
             mixing_playback
                 .start()
                 .map_err(|e| format!("Playback start: {e}"))?;
+            // Playback belongs to the connection whose canceller it feeds.
+            if !Arc::ptr_eq(&session, &self.inner.snapshot()) {
+                let _ = mixing_playback.stop();
+                return Err("The connection changed while the speakers were opening".into());
+            }
 
             {
                 let __session = self.inner.snapshot();

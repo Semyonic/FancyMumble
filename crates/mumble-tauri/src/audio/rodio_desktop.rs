@@ -259,8 +259,9 @@ fn capture_thread(
 
 // -- Custom Source for Mumble audio mixing --------------------------
 
-/// Number of mono samples to mix per refill (20 ms at 48 kHz).
-const MIX_CHUNK_SIZE: usize = 960;
+/// Number of mono samples to mix per refill (5 ms at 48 kHz).  Whatever is
+/// taken early is missing from the queue that the speaker's delay is based on.
+const MIX_CHUNK_SIZE: usize = 240;
 /// Refill back-off (in mono samples) when a refill returns no data.
 /// 5 ms keeps the speaker buffer mutex contention bounded (max
 /// ~200 lock attempts/s per source) while letting a transient jitter
@@ -842,7 +843,7 @@ mod tests {
         {
             let mut bufs = buffers.lock().unwrap();
             let buf = bufs.entry(1).or_default();
-            for _ in 0..MIX_CHUNK_SIZE {
+            for _ in 0..960 {
                 buf.push_back(-0.3);
             }
         }

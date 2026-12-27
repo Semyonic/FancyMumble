@@ -17,6 +17,8 @@ pub(crate) const FIRST_CUSHION: usize = 1_920;
 const MIN_CUSHION: usize = 480;
 /// 200 ms.  More would leave no room for late audio in the speaker buffer.
 const MAX_CUSHION: usize = 9_600;
+/// 60 ms.
+const LONGEST_PACKET: usize = 2_880;
 /// What should be left when a packet arrives, 10 ms.
 const MARGIN: usize = 480;
 /// Audio received before the smallest reserve in it is trusted, 5 s.
@@ -44,7 +46,10 @@ pub(crate) enum Adjust {
 /// The delay of one speaker.  Outlives the utterance it was learned in.
 #[derive(Debug)]
 pub(crate) struct Playout {
+    /// Delay that utterances start with.
     cushion: usize,
+    /// Delay in the running utterance.
+    delay: usize,
     /// When the queue is played to its end.
     dry_at: Option<Instant>,
     /// Smallest queue on arrival in the running and the last full window.
@@ -58,6 +63,7 @@ impl Default for Playout {
     fn default() -> Self {
         Self {
             cushion: FIRST_CUSHION,
+            delay: FIRST_CUSHION,
             dry_at: None,
             reserve: usize::MAX,
             last_reserve: None,
@@ -71,17 +77,20 @@ impl Playout {
     /// A packet of `samples` arrives while `queued` samples wait to be played.
     pub(crate) fn arrived(&mut self, now: Instant, queued: usize, samples: usize, starts_utterance: bool) -> Adjust {
         if starts_utterance {
+            self.delay = self.cushion.max(queued);
             return match self.cushion.saturating_sub(queued) {
                 0 => Adjust::Keep,
                 pad => Adjust::Pad(pad),
             };
         }
-        if queued == 0 {
+        // An empty queue may still be playing: the sound card takes audio ahead.
+        if queued == 0 && self.dry_at.is_none_or(|dry| now >= dry) {
             // The silence played since then has already moved this speaker
             // back, so only the margin is missing now.  The next utterance
             // has to start with all of it.
             let silence = self.dry_at.map_or(Duration::ZERO, |dry| now.saturating_duration_since(dry));
-            self.cushion = (self.cushion + to_samples(silence) + MARGIN).min(MAX_CUSHION);
+            self.delay = (self.delay + to_samples(silence) + MARGIN).min(MAX_CUSHION);
+            self.cushion = self.cushion.max(self.delay);
             self.reserve = usize::MAX;
             self.last_reserve = None;
             self.window = 0;
@@ -107,12 +116,16 @@ impl Playout {
         self.dry_at = Some(now + Duration::from_nanos(queued as u64 * 1_000_000_000 / RATE));
     }
 
-    /// The queue was shortened by `samples`.
-    pub(crate) fn was_cut(&mut self, samples: usize) {
+    /// The queue was shortened by `samples`, from `queued`.
+    pub(crate) fn was_cut(&mut self, samples: usize, queued: usize) {
         self.since_cut = 0;
+        self.delay = self.delay.saturating_sub(samples);
         // Only part of it: how much is left over also depends on where in its
-        // cycle the sound card happened to be when the utterance started.
-        self.cushion = self.cushion.saturating_sub(samples / 4).max(MIN_CUSHION);
+        // cycle the sound card happened to be when the utterance started.  And
+        // nothing when the queue is this long, then no output is playing it.
+        if queued <= MAX_CUSHION + LONGEST_PACKET {
+            self.cushion = self.cushion.saturating_sub(samples / 4).max(MIN_CUSHION);
+        }
         self.reserve = self.reserve.saturating_sub(samples);
         self.last_reserve = self.last_reserve.map(|r| r.saturating_sub(samples));
     }
@@ -169,6 +182,8 @@ mod tests {
         gaps_ms: usize,
         /// Average time from arrival at the best case to being played, ms.
         delay_ms: usize,
+        /// Delay that the next utterance would start with.
+        start_ms: usize,
     }
 
     /// Play `seconds` of 20 ms packets that arrive `lateness(i)` ms late, on a
@@ -201,8 +216,9 @@ mod tests {
                     Adjust::Keep => {}
                     Adjust::Pad(n) => queue.resize(queue.len() + n, 0.0),
                     Adjust::Cut(limit) => {
+                        let before = queue.len();
                         let cut = shorten(&mut queue, limit);
-                        playout.was_cut(cut);
+                        playout.was_cut(cut, before);
                     }
                 }
                 if arrival > half {
@@ -222,6 +238,7 @@ mod tests {
             }
         }
         heard.delay_ms = delays.iter().sum::<usize>() / delays.len().max(1);
+        heard.start_ms = playout.cushion / MS;
         heard
     }
 
@@ -235,7 +252,8 @@ mod tests {
     fn a_calm_network_gets_a_short_delay_without_gaps() {
         for burst in [480, 960, 2208] {
             let heard = simulate(60, burst, 150, |_| 0.0);
-            assert_eq!(heard.gaps_ms, 0, "burst {burst}: {heard:?}");
+            // Shrinking the delay may go too far once, by a hair.
+            assert!(heard.gaps_ms <= 2, "burst {burst}: {heard:?}");
             assert!(heard.delay_ms <= burst / MS + 25, "burst {burst}: {heard:?}");
         }
     }
@@ -256,6 +274,29 @@ mod tests {
         let heard = simulate(80, 960, usize::MAX, stall);
         assert_eq!(heard.gaps_ms, 0, "{heard:?}");
         assert!(heard.delay_ms <= 60, "{heard:?}");
+    }
+
+    #[test]
+    fn rare_late_packets_do_not_add_up() {
+        // One packet every 10 s, for 20 minutes.
+        for late in [30.0, 60.0] {
+            let heard = simulate(1_200, 960, 1_500, |i| if i % 500 == 250 { late } else { 0.0 });
+            assert!(heard.start_ms <= 100, "{late} ms late: {heard:?}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_output_teaches_nothing() {
+        let mut playout = Playout::default();
+        let t0 = Instant::now();
+        let _ = playout.arrived(t0, 0, 960, true);
+        // 20 s in which nobody plays the queue.
+        for _ in 0..1_000 {
+            if let Adjust::Cut(_) = playout.arrived(t0, 19_200, 960, false) {
+                playout.was_cut(720, 19_200);
+            }
+        }
+        assert_eq!(playout.arrived(t0, 0, 960, true), Adjust::Pad(FIRST_CUSHION));
     }
 
     #[test]

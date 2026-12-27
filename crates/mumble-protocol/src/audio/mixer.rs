@@ -206,7 +206,14 @@ impl AudioMixer {
             <= MAX_SPEAKER_BUFFER_SAMPLES;
         if concealed > 0 && fits {
             match conceal(speaker.decoder.as_mut(), packet, concealed, silence_units > 0) {
-                Ok(frames) => frames.iter().for_each(|f| push_samples(&self.buffers, session, f)),
+                Ok(mut frames) => {
+                    if let (Some(first), true) = (frames.first_mut(), held_back) {
+                        // This is what follows the silence, not the packet.
+                        apply_boundary_crossfade(first, &mut speaker.prev_last_sample);
+                        speaker.prev_last_sample = None;
+                    }
+                    frames.iter().for_each(|f| push_samples(&self.buffers, session, f));
+                }
                 Err(e) => tracing::debug!("loss concealment failed for session {session}: {e}"),
             }
         }
@@ -382,7 +389,8 @@ fn hold_back(
             true
         }
         Adjust::Cut(limit) => {
-            playout.was_cut(shorten(queue, limit));
+            let queued = queue.len();
+            playout.was_cut(shorten(queue, limit), queued);
             false
         }
     }
@@ -1348,6 +1356,26 @@ mod tests {
     #[cfg(feature = "opus-codec")]
     fn held_back(bufs: &SpeakerBuffers, session: u32) -> usize {
         bufs.lock().unwrap()[&session].iter().take_while(|s| **s == 0.0).count()
+    }
+
+    #[cfg(feature = "opus-codec")]
+    #[test]
+    fn a_loss_that_empties_the_queue_does_not_click() {
+        for packet_samples in [960, 1920, 2880] {
+            let bufs = make_buffers();
+            let mut mixer = AudioMixer::new(bufs.clone(), AudioFormat::MONO_48KHZ_F32);
+            let packets = tone_packets(packet_samples, 8);
+            for (n, packet) in packets.iter().enumerate() {
+                if n == 6 {
+                    bufs.lock().unwrap().get_mut(&1).unwrap().clear();
+                } else {
+                    mixer.feed(1, packet).unwrap();
+                }
+            }
+            let audio: Vec<f32> = bufs.lock().unwrap()[&1].iter().copied().collect();
+            let step = audio.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+            assert!(step < 0.1, "jump of {step} ({packet_samples})");
+        }
     }
 
     #[cfg(feature = "opus-codec")]
