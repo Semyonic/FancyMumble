@@ -18,6 +18,7 @@ mod admin;
 mod audio;
 mod audio_tasks;
 mod calibration;
+mod playback_watchdog;
 mod tx_health;
 mod voice_replay;
 mod channels;

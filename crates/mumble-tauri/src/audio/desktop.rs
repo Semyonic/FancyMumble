@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use mumble_protocol::audio::capture::AudioCapture;
 use mumble_protocol::audio::sample::{AudioFormat, AudioFrame};
@@ -256,6 +256,10 @@ impl AudioCapture for CpalCapture {
             buffer_size: cpal::BufferSize::Default,
         };
         let err_cb = move |err: cpal::StreamError| {
+            if !super::is_fatal_stream_error(&err) {
+                debug!("cpal input overrun: {err}");
+                return;
+            }
             error!("cpal input error: {err}");
             if let Ok(mut slot) = err_slot.lock() {
                 *slot = Some(err.to_string());
@@ -718,6 +722,10 @@ impl super::MixingPlayback for CpalMixingPlayback {
         };
         let err_slot = self.stream_error.clone();
         let err_cb = move |err: cpal::StreamError| {
+            if !super::is_fatal_stream_error(&err) {
+                debug!("cpal output underrun: {err}");
+                return;
+            }
             error!("cpal mixing output error: {err}");
             if let Ok(mut slot) = err_slot.lock() {
                 *slot = Some(err.to_string());
@@ -789,8 +797,8 @@ impl super::MixingPlayback for CpalMixingPlayback {
         self.stream_error.lock().ok().and_then(|g| g.clone())
     }
 
-    fn callback_ticks(&self) -> u64 {
-        self.callback_ticks.load(Ordering::Relaxed)
+    fn callback_ticks(&self) -> Option<u64> {
+        Some(self.callback_ticks.load(Ordering::Relaxed))
     }
 
     fn opened_device_name(&self) -> Option<String> {

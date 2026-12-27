@@ -441,7 +441,7 @@ mod voice_pipeline {
         fn spawn_inbound_watchdog(&self) {
             let session = self.inner.snapshot();
             let handle = tokio::spawn(async move {
-                super::super::audio_tasks::inbound_playback_watchdog(session).await;
+                super::super::playback_watchdog::inbound_playback_watchdog(session).await;
             });
             if let Ok(mut state) = self.inner.snapshot().lock() {
                 if let Some(prev) = state.audio.inbound_watchdog_handle.replace(handle) {
@@ -1018,6 +1018,7 @@ mod voice_pipeline {
             (selected_output, output_vol, buffers, speaker_volumes, observed)
         };
 
+        let recovered_buffers = Arc::clone(&speaker_buffers);
         let mut fresh_pb = PlatformAudioFactory::create_mixing_playback(
             selected_output.as_deref(),
             output_vol,
@@ -1030,7 +1031,16 @@ mod voice_pipeline {
             .map_err(|e| format!("Playback recovery start: {e}"))?;
 
         let mut state = session.lock().map_err(|e| e.to_string())?;
-        if state.audio.voice_state == VoiceState::Inactive {
+        // Opening the device happens without the lock, so voice may have been
+        // stopped or restarted meanwhile.  Installing this stream then would
+        // replace the new one with a stream that reads dead buffers.
+        let still_current = state
+            .audio
+            .mixer
+            .as_ref()
+            .is_some_and(|mixer| Arc::ptr_eq(&mixer.buffers(), &recovered_buffers));
+        if !still_current {
+            drop(state);
             let _ = fresh_pb.stop();
             return Ok(());
         }

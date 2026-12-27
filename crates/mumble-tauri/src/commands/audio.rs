@@ -173,8 +173,11 @@ pub(crate) fn get_tx_audio_health(
 }
 
 /// Restart the outbound microphone capture pipeline while voice is active.
+///
+/// Must stay `async`: Tauri runs sync commands on the main thread, outside the
+/// Tokio runtime, where the `tokio::spawn` in the pipeline start would panic.
 #[tauri::command]
-pub(crate) fn restart_outbound_audio(state: tauri::State<'_, AppState>) -> Result<(), String> {
+pub(crate) async fn restart_outbound_audio(state: tauri::State<'_, AppState>) -> Result<(), String> {
     if state.voice_state() != VoiceState::Active {
         return Err("Voice is not active".into());
     }

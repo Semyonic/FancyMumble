@@ -149,6 +149,21 @@ impl TxHealthTracker {
         self
     }
 
+    /// Start counting from `snap`.  Transport counters accumulate for the whole
+    /// connection while a tracker only lives from one unmute to the next, so
+    /// without a baseline every unmute would report old drops, fallbacks and
+    /// resyncs as new problems.
+    pub fn with_transport_baseline(mut self, snap: &TransportSnapshot) -> Self {
+        self.c.last_dropped_seen = snap.tcp_tunnel_dropped;
+        self.c.last_seen_resyncs_sent = snap.client_nonce_resyncs_sent;
+        self.c.last_udp_fallbacks = snap.udp_fallbacks;
+        self.c.last_udp_recoveries = snap.udp_recoveries;
+        self.c.last_rx_resyncs_requested = snap.rx_resyncs_requested;
+        self.c.udp_sent_at_last_ack = snap.udp_audio_sent;
+        self.c.last_server_udp_good = snap.server_udp_good;
+        self
+    }
+
     pub fn push_event(&mut self, kind: &str, detail: impl Into<String>) {
         if self.recent_events.len() >= MAX_RECENT_EVENTS {
             let _ = self.recent_events.pop_front();
@@ -567,6 +582,41 @@ mod tests {
             true,
         );
         assert_eq!(tracker.c.recovery_attempts, 0);
+    }
+
+    #[test]
+    fn unmuting_again_does_not_report_old_transport_problems() {
+        let t0 = Instant::now();
+        // State of the connection at the moment of the second unmute.
+        let mut snap = TransportSnapshot {
+            udp_active: true,
+            udp_audio_sent: 5_000,
+            tcp_tunnel_dropped: 7,
+            client_nonce_resyncs_sent: 2,
+            server_ping_replies: 40,
+            server_udp_good: 4_900,
+            udp_fallbacks: 1,
+            udp_recoveries: 1,
+            rx_resyncs_requested: 3,
+            ..Default::default()
+        };
+        let mut tracker =
+            TxHealthTracker::new(t0, 10, Arc::new(AtomicU64::new(0))).with_transport_baseline(&snap);
+        let settings = AudioSettings::default();
+
+        assert_eq!(tracker.evaluate_transport(t0, &snap), ProbeAction::Idle);
+        let (payload, _) = tracker.snapshot_and_reset_window(t0, &settings, false, false, &snap);
+        assert_eq!(payload.status, TxHealthStatus::Standby);
+        assert!(payload.recent_events.is_empty(), "{:?}", payload.recent_events);
+
+        // New problems after the unmute are still reported.
+        snap.tcp_tunnel_dropped = 8;
+        snap.udp_fallbacks = 2;
+        let _ = tracker.evaluate_transport(t0, &snap);
+        let (payload, _) = tracker.snapshot_and_reset_window(t0, &settings, false, false, &snap);
+        assert_eq!(payload.status, TxHealthStatus::QueueDropped);
+        let kinds: Vec<&str> = payload.recent_events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["udp_fallback", "queue_dropped"]);
     }
 
     #[test]

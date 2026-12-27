@@ -650,6 +650,10 @@ impl super::MixingPlayback for RodioMixingPlayback {
         let err_slot = self.stream_error.clone();
         let device_sink = builder
             .with_error_callback(move |err| {
+                if !super::is_fatal_stream_error(&err) {
+                    debug!("rodio output underrun: {err}");
+                    return;
+                }
                 error!("rodio output stream error: {err}");
                 if let Ok(mut slot) = err_slot.lock() {
                     *slot = Some(err.to_string());
@@ -699,8 +703,8 @@ impl super::MixingPlayback for RodioMixingPlayback {
         self.stream_error.lock().ok().and_then(|g| g.clone())
     }
 
-    fn callback_ticks(&self) -> u64 {
-        self.callback_ticks.load(Ordering::Relaxed)
+    fn callback_ticks(&self) -> Option<u64> {
+        Some(self.callback_ticks.load(Ordering::Relaxed))
     }
 
     fn opened_device_name(&self) -> Option<String> {

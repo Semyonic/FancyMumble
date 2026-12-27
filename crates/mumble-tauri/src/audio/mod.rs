@@ -130,9 +130,10 @@ pub trait MixingPlayback: Send + 'static {
         None
     }
     /// Monotonically increasing heartbeat counter incremented from the
-    /// audio output callback while the stream is alive.
-    fn callback_ticks(&self) -> u64 {
-        0
+    /// audio output callback while the stream is alive, or `None` when the
+    /// backend does not report one.
+    fn callback_ticks(&self) -> Option<u64> {
+        None
     }
     /// Display name of the output device currently opened by this stream.
     fn opened_device_name(&self) -> Option<String> {
@@ -156,6 +157,16 @@ pub(crate) fn adaptive_prebuffer_targets(packet_samples: usize) -> (usize, usize
     let pre_buffer = (pkt + 960).clamp(1920, 5760);
     let prime_timeout = (pkt + 1920).clamp(2880, 5760);
     (pre_buffer, prime_timeout)
+}
+
+/// Whether a stream error means the stream has to be reopened.
+///
+/// ALSA reports every underrun/overrun through the error callback and then
+/// recovers by itself; reopening the device for one turns a tiny glitch into
+/// an audible gap.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn is_fatal_stream_error(err: &cpal::StreamError) -> bool {
+    !matches!(err, cpal::StreamError::BufferUnderrun)
 }
 
 /// Query the OS default input device name on desktop.
@@ -322,6 +333,17 @@ mod tests {
                 "asymmetric: soft_clip({v})={pos}, soft_clip({})={neg}", -v
             );
         }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn only_xruns_are_survivable_stream_errors() {
+        use cpal::StreamError;
+        assert!(!is_fatal_stream_error(&StreamError::BufferUnderrun));
+        assert!(is_fatal_stream_error(&StreamError::DeviceNotAvailable));
+        assert!(is_fatal_stream_error(&StreamError::StreamInvalidated));
+        let err = cpal::BackendSpecificError { description: "gone".into() };
+        assert!(is_fatal_stream_error(&StreamError::BackendSpecific { err }));
     }
 
     #[cfg(not(target_os = "android"))]
