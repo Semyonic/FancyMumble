@@ -100,6 +100,9 @@ pub(super) struct AudioPipelineState {
     pub playback_restarts: Arc<AtomicU32>,
     /// Held while the output stream is being replaced.
     pub playback_reopen: Arc<tokio::sync::Mutex<()>>,
+    /// Lives as long as the session, so that it does not have to learn the
+    /// room again each time the microphone opens.
+    pub echo: Arc<crate::audio::EchoCanceller>,
     pub outbound_task_handle: Option<tokio::task::JoinHandle<()>>,
     /// Asks the outbound task to send the end of the speech and exit.
     pub outbound_stop: Arc<AtomicBool>,

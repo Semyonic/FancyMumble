@@ -268,6 +268,19 @@ export function AudioPanel({
       <section className={styles.section}>
         <h3 className={styles.sectionTitle}>{t("audio.audioProcessing")}</h3>
 
+        {isDesktopPlatform() && (
+          <div className={styles.toggleRow}>
+            <div className={styles.toggleInfo}>
+              <span className={styles.fieldLabel}>{t("audio.echoCancellation")}</span>
+              <p className={styles.fieldHint}>{t("audio.echoCancellationHint")}</p>
+            </div>
+            <Toggle
+              checked={settings.echo_cancellation}
+              onChange={() => onChange({ echo_cancellation: !settings.echo_cancellation })}
+            />
+          </div>
+        )}
+
         <div className={styles.toggleRow}>
           <div className={styles.toggleInfo}>
             <span className={styles.fieldLabel}>{t("audio.autoGain")}</span>

@@ -34,6 +34,16 @@ mod desktop;
 pub(crate) mod devices;
 
 #[cfg(not(target_os = "android"))]
+mod echo;
+#[cfg(not(target_os = "android"))]
+pub(crate) use echo::EchoCanceller;
+
+/// Android's own voice input already removes the echo.
+#[cfg(target_os = "android")]
+#[derive(Default)]
+pub(crate) struct EchoCanceller;
+
+#[cfg(not(target_os = "android"))]
 mod resample;
 #[cfg(not(target_os = "android"))]
 use resample::Resampler;
@@ -143,6 +153,8 @@ pub trait MixingPlayback: Send + 'static {
     fn callback_ticks(&self) -> Option<u64> {
         None
     }
+    /// Tell `echo` what is played, so that it can be removed from the microphone.
+    fn set_echo_canceller(&mut self, _echo: Arc<EchoCanceller>) {}
     /// The output device this stream was opened on, if the backend knows.
     fn opened_output(&self) -> Option<OpenedOutput> {
         None

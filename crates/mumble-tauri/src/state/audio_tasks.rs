@@ -123,6 +123,7 @@ pub(super) struct OutboundLoopContext {
     pub server_suppressed: Arc<AtomicBool>,
     pub tx_health: Arc<Mutex<TxAudioHealthPayload>>,
     pub playback_restarts: Arc<AtomicU32>,
+    pub echo: Arc<crate::audio::EchoCanceller>,
     /// Set by `stop_outbound`: finish the transmission and exit.
     pub stop: Arc<AtomicBool>,
 }
@@ -388,6 +389,7 @@ fn attempt_capture_recovery(
         &ctx.audio_settings,
         Arc::clone(&ctx.input_vol),
         ctx.max_bandwidth,
+        &ctx.echo,
     ) {
         Ok(mut rebuilt) => match rebuilt.start() {
             Ok(()) => {

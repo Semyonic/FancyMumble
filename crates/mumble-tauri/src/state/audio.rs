@@ -256,6 +256,7 @@ mod voice_pipeline {
                 speaker_buffers,
                 speaker_volumes,
             )?;
+            mixing_playback.set_echo_canceller(self.inner.snapshot().lock().map_err(|e| e.to_string())?.audio.echo.clone());
             mixing_playback
                 .start()
                 .map_err(|e| format!("Playback start: {e}"))?;
@@ -470,7 +471,7 @@ mod voice_pipeline {
         ) -> Result<(), String> {
             let in_background = !Arc::ptr_eq(&session, &self.inner.snapshot());
             // Re-use existing input volume handle or create a new one.
-            let (epoch, input_vol, app, own_session, max_bandwidth, server_muted, server_suppressed, tx_health, playback_restarts) = {
+            let (epoch, input_vol, app, own_session, max_bandwidth, server_muted, server_suppressed, tx_health, playback_restarts, echo) = {
                 let mut state = session.lock().map_err(|e| e.to_string())?;
                 if let Some(prev) = state.audio.outbound_task_handle.take() {
                     prev.abort();
@@ -485,12 +486,13 @@ mod voice_pipeline {
                     state.audio.server_suppressed.clone(),
                     state.audio.tx_health.clone(),
                     state.audio.playback_restarts.clone(),
+                    state.audio.echo.clone(),
                 )
             };
             let input_vol = input_vol
                 .unwrap_or_else(|| Arc::new(AtomicU32::new(audio_settings.input_volume.to_bits())));
 
-            let outbound = build_outbound_pipeline(audio_settings, input_vol.clone(), max_bandwidth)?;
+            let outbound = build_outbound_pipeline(audio_settings, input_vol.clone(), max_bandwidth, &echo)?;
             // capture.start() is deferred to outbound_audio_loop so the
             // cpal stream only begins producing samples once the encoding
             // loop is ready to consume them, avoiding buffer overflow on
@@ -509,6 +511,7 @@ mod voice_pipeline {
                     server_suppressed,
                     tx_health,
                     playback_restarts,
+                    echo,
                     stop: stop.clone(),
                 };
                 Some(tokio::spawn(async move {
@@ -572,6 +575,7 @@ mod voice_pipeline {
                 speaker_buffers,
                 speaker_volumes,
             )?;
+            mixing_playback.set_echo_canceller(self.inner.snapshot().lock().map_err(|e| e.to_string())?.audio.echo.clone());
             mixing_playback
                 .start()
                 .map_err(|e| format!("Playback start: {e}"))?;
@@ -859,7 +863,7 @@ mod voice_pipeline {
                 480,
                 input_vol,
             )?;
-            let filters = build_outbound_filters(&audio_settings, 10);
+            let filters = build_outbound_filters(&audio_settings, 10, None);
             let (playback, speaker_buffers) = super::super::voice_replay::make_voice_replay_playback(
                 &audio_settings,
                 output_vol,
@@ -1084,7 +1088,7 @@ mod voice_pipeline {
         let route = crate::audio::output_route(selected_output.as_deref());
 
         let dead_playback;
-        let (output_vol, speaker_buffers, speaker_volumes) = {
+        let (output_vol, speaker_buffers, speaker_volumes, echo) = {
             let mut state = session.lock().map_err(|e| e.to_string())?;
             if state.audio.voice_state == VoiceState::Inactive {
                 return Ok(());
@@ -1111,7 +1115,7 @@ mod voice_pipeline {
                     if cfg!(target_os = "linux") { state.audio.mixing_playback.take() } else { None }
                 }
             };
-            (output_vol, buffers, speaker_volumes)
+            (output_vol, buffers, speaker_volumes, state.audio.echo.clone())
         };
         // Closing a stream can wait for its audio thread; do not hold up the
         // network loop, which needs the same lock for every voice packet.
@@ -1126,6 +1130,7 @@ mod voice_pipeline {
             speaker_buffers,
             speaker_volumes,
         )?;
+        fresh_pb.set_echo_canceller(echo);
         fresh_pb
             .start()
             .map_err(|e| format!("Playback recovery start: {e}"))?;
@@ -1237,6 +1242,7 @@ mod voice_pipeline {
         audio_settings: &AudioSettings,
         input_vol: Arc<AtomicU32>,
         max_bandwidth: Option<u32>,
+        echo: &Arc<crate::audio::EchoCanceller>,
     ) -> Result<OutboundPipeline, String> {
         /// Always capture and run DSP filters (AGC, denoiser, noise gate) on
         /// fixed 10 ms (480-sample) frames so 40/60 ms packets never distort DSP.
@@ -1285,7 +1291,7 @@ mod voice_pipeline {
         let encoder = OpusEncoder::new(encoder_config, AudioFormat::MONO_48KHZ_F32)
             .map_err(|e| format!("Encoder init: {e}"))?;
 
-        let outbound_filters = build_outbound_filters(audio_settings, DSP_FRAME_MS);
+        let outbound_filters = build_outbound_filters(audio_settings, DSP_FRAME_MS, Some(echo));
 
         info!(
             "start_outbound_pipeline: filters={}, noise_suppression={}, threshold={:.5}, \
@@ -1310,8 +1316,18 @@ mod voice_pipeline {
     /// pipeline.  Shared by `start_outbound_pipeline` and the voice
     /// replay task so users hear *exactly* what is sent over the wire,
     /// gating, denoising, AGC and all.
-    pub(super) fn build_outbound_filters(settings: &AudioSettings, dsp_frame_ms: u32) -> FilterChain {
+    pub(super) fn build_outbound_filters(
+        settings: &AudioSettings,
+        dsp_frame_ms: u32,
+        echo: Option<&Arc<crate::audio::EchoCanceller>>,
+    ) -> FilterChain {
         let mut filters = FilterChain::new();
+        #[cfg(not(target_os = "android"))]
+        if let Some(echo) = echo.filter(|_| settings.echo_cancellation) {
+            filters.push(Box::new(echo.filter()));
+        }
+        #[cfg(target_os = "android")]
+        let _ = echo;
         if let Some(agc) = build_agc_filter(settings, dsp_frame_ms) {
             filters.push(Box::new(agc));
         }
@@ -1468,9 +1484,20 @@ mod voice_pipeline {
             let voice_activation = AudioSettings { auto_gain: false, ..Default::default() };
             let push_to_talk = AudioSettings { push_to_talk: true, ..voice_activation.clone() };
             // Denoiser and gate, or just the denoiser.
-            assert_eq!(build_outbound_filters(&voice_activation, 10).len(), 2);
-            assert_eq!(build_outbound_filters(&push_to_talk, 10).len(), 1);
+            assert_eq!(build_outbound_filters(&voice_activation, 10, None).len(), 2);
+            assert_eq!(build_outbound_filters(&push_to_talk, 10, None).len(), 1);
             assert!(voice_activation.needs_pipeline_restart(&push_to_talk));
+        }
+
+        #[cfg(not(target_os = "android"))]
+        #[test]
+        fn echo_is_removed_only_when_asked_for() {
+            let echo = Arc::default();
+            let off = AudioSettings::default();
+            let on = AudioSettings { echo_cancellation: true, ..off.clone() };
+            assert!(off.needs_pipeline_restart(&on));
+            let filters = |settings| build_outbound_filters(settings, 10, Some(&echo)).len();
+            assert_eq!(filters(&on), filters(&off) + 1);
         }
 
         #[test]

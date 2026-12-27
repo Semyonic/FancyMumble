@@ -61,6 +61,8 @@
     "noiseSuppression": "噪声抑制",
     "noiseSuppressionHint": "在声音到达听众前抑制背景噪声。",
     "audioProcessing": "音频处理",
+    "echoCancellation": "回声消除",
+    "echoCancellationHint": "使用扬声器收听时请开启，以免对方听到自己的声音。使用耳机时请保持关闭：其他人说话时，您的声音会略微变弱。",
     "autoGain": "自动增益",
     "autoGainHint": "自动调整麦克风音量，使音量保持稳定。",
     "maxAmplification": "最大放大",

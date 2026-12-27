@@ -1050,6 +1050,10 @@ pub struct AudioSettings {
     /// Force audio to use TCP tunnel instead of UDP (e.g. behind strict NAT).
     #[serde(default)]
     pub force_tcp_audio: bool,
+    /// Remove what the speakers play from the microphone.  Off by default: with
+    /// headphones there is no echo, and it costs a little of one's own voice.
+    #[serde(default)]
+    pub echo_cancellation: bool,
 }
 
 impl AudioSettings {
@@ -1104,6 +1108,7 @@ impl AudioSettings {
             || self.denoiser_algorithm != other.denoiser_algorithm
             || self.denoiser_params != other.denoiser_params
             || self.auto_input_sensitivity != other.auto_input_sensitivity
+            || self.echo_cancellation != other.echo_cancellation
     }
 
     /// Whether the noise gate decides when to transmit (voice activation).
@@ -1138,6 +1143,7 @@ impl Default for AudioSettings {
             output_volume: 1.0,
             auto_input_sensitivity: false,
             force_tcp_audio: false,
+            echo_cancellation: false,
         }
     }
 }

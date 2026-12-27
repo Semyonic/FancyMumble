@@ -63,6 +63,7 @@ function makeSettings(overrides: Partial<AudioSettings> = {}): AudioSettings {
     output_volume: 1,
     auto_input_sensitivity: false,
     force_tcp_audio: false,
+    echo_cancellation: false,
     ...overrides,
   };
 }

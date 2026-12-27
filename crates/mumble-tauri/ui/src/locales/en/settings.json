@@ -61,6 +61,8 @@
     "noiseSuppression": "Noise Suppression",
     "noiseSuppressionHint": "Reduces background noise before your voice reaches listeners.",
     "audioProcessing": "Audio Processing",
+    "echoCancellation": "Echo Cancellation",
+    "echoCancellationHint": "Turn this on if you listen on loudspeakers, so that others do not hear themselves. Leave it off with headphones: it softens your voice a little while others are talking.",
     "autoGain": "Auto Gain",
     "autoGainHint": "Automatically adjusts microphone volume for consistent levels.",
     "maxAmplification": "Max Amplification",

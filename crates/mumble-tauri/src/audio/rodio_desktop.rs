@@ -530,15 +530,23 @@ impl Source for MumbleMixerSource {
 /// it with its much rougher linear interpolation.
 struct AtDeviceRate {
     mix: MumbleMixerSource,
+    echo: Arc<super::EchoCanceller>,
+    /// Played samples not yet passed on to `echo`.
+    played: Vec<f32>,
     resampler: super::Resampler,
     ready: VecDeque<f32>,
     rate: NonZero<u32>,
 }
 
 impl AtDeviceRate {
-    fn new(mix: MumbleMixerSource, rate: NonZero<u32>) -> Self {
+    /// 2 ms: rare enough for the lock behind it, and little is left over
+    /// until the next callback.
+    const PLAYED_CHUNK: usize = 96;
+
+    fn new(mix: MumbleMixerSource, echo: Arc<super::EchoCanceller>, rate: NonZero<u32>) -> Self {
         let resampler = super::Resampler::new(SAMPLE_RATE_48K.get(), rate.get());
-        Self { mix, resampler, ready: VecDeque::new(), rate }
+        let played = Vec::with_capacity(Self::PLAYED_CHUNK);
+        Self { mix, echo, played, resampler, ready: VecDeque::new(), rate }
     }
 }
 
@@ -548,6 +556,11 @@ impl Iterator for AtDeviceRate {
     fn next(&mut self) -> Option<f32> {
         while self.ready.is_empty() {
             let sample = self.mix.next()?;
+            self.played.push(sample);
+            if self.played.len() == Self::PLAYED_CHUNK {
+                self.echo.played(&self.played);
+                self.played.clear();
+            }
             self.resampler.push(sample, &mut |s| self.ready.push_back(s));
         }
         self.ready.pop_front()
@@ -591,6 +604,7 @@ pub struct RodioMixingPlayback {
     stream_error: Arc<Mutex<Option<String>>>,
     callback_ticks: Arc<AtomicU64>,
     opened_output: Option<super::OpenedOutput>,
+    echo: Arc<super::EchoCanceller>,
 }
 
 impl RodioMixingPlayback {
@@ -610,6 +624,7 @@ impl RodioMixingPlayback {
             stream_error: Arc::new(Mutex::new(None)),
             callback_ticks: Arc::new(AtomicU64::new(0)),
             opened_output: None,
+            echo: Arc::default(),
         })
     }
 }
@@ -667,7 +682,7 @@ impl super::MixingPlayback for RodioMixingPlayback {
             self.running.clone(),
             self.callback_ticks.clone(),
         );
-        mixer.add(AtDeviceRate::new(source, cfg_rate));
+        mixer.add(AtDeviceRate::new(source, self.echo.clone(), cfg_rate));
 
         self._device_sink = Some(device_sink);
         Ok(())
@@ -692,6 +707,10 @@ impl super::MixingPlayback for RodioMixingPlayback {
 
     fn opened_output(&self) -> Option<super::OpenedOutput> {
         self.opened_output.clone()
+    }
+
+    fn set_echo_canceller(&mut self, echo: Arc<super::EchoCanceller>) {
+        self.echo = echo;
     }
 }
 
@@ -742,7 +761,7 @@ mod tests {
         let buffers: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
         let _ = buffers.lock().unwrap().insert(1, VecDeque::from(vec![0.5_f32; 48_000]));
         let source = make_source(buffers.clone(), Arc::new(Mutex::new(HashMap::new())));
-        let mut source = AtDeviceRate::new(source, NonZero::new(44_100).unwrap());
+        let mut source = AtDeviceRate::new(source, Arc::default(), NonZero::new(44_100).unwrap());
         assert_eq!(source.sample_rate().get(), 44_100);
         let played: Vec<f32> = source.by_ref().take(22_050).collect();
         assert!(played[1_000..].iter().all(|s| (s - 0.5).abs() < 1e-3));

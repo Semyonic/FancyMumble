@@ -395,6 +395,7 @@ pub struct CpalMixingPlayback {
     stream_error: Arc<Mutex<Option<String>>>,
     callback_ticks: Arc<AtomicU64>,
     opened_output: super::OpenedOutput,
+    echo: Arc<super::EchoCanceller>,
 }
 
 /// Mutable per-callback underrun tracking state for `CpalMixingPlayback`.
@@ -491,6 +492,7 @@ impl CpalMixingPlayback {
             stream_error: Arc::new(Mutex::new(None)),
             callback_ticks: Arc::new(AtomicU64::new(0)),
             opened_output,
+            echo: Arc::default(),
         })
     }
 }
@@ -531,6 +533,7 @@ struct OutputCallbackCtx {
     diag: CallbackDiag,
     pb_state: PlaybackState,
     mixed_buf: Vec<f32>,
+    echo: Arc<super::EchoCanceller>,
 }
 
 impl OutputCallbackCtx {
@@ -553,12 +556,14 @@ impl OutputCallbackCtx {
         }
         self.diag.log_if_due(src_needed, valid_count, out_frames);
 
-        for i in 0..src_needed {
-            let mixed = (i < valid_count).then(|| self.mixed_buf[i]);
+        self.mixed_buf.resize(src_needed, 0.0);
+        for (i, sample) in self.mixed_buf.iter_mut().enumerate() {
+            let mixed = (i < valid_count).then_some(*sample);
             self.diag.peak = self.diag.peak.max(mixed.unwrap_or(0.0).abs());
-            let sample = next_output_sample(mixed, &mut self.pb_state, vol);
-            self.resampler.push(sample, &mut |s| self.ready.push_back(s));
+            *sample = next_output_sample(mixed, &mut self.pb_state, vol);
+            self.resampler.push(*sample, &mut |s| self.ready.push_back(s));
         }
+        self.echo.played(&self.mixed_buf);
         for i in 0..out_frames {
             write_frame(i, self.ready.pop_front().unwrap_or(0.0));
         }
@@ -601,6 +606,7 @@ impl super::MixingPlayback for CpalMixingPlayback {
             diag: CallbackDiag { callbacks: 0, underrun: 0, partial: 0, none: 0, peak: 0.0, buf_depth: 0 },
             pb_state: PlaybackState { last_sample: 0.0, in_underrun: false, ramp_pos: 0, underrun_samples: 0 },
             mixed_buf: Vec::new(),
+            echo: self.echo.clone(),
         };
         let err_slot = self.stream_error.clone();
         let err_cb = move |err: cpal::StreamError| {
@@ -686,6 +692,10 @@ impl super::MixingPlayback for CpalMixingPlayback {
 
     fn opened_output(&self) -> Option<super::OpenedOutput> {
         Some(self.opened_output.clone())
+    }
+
+    fn set_echo_canceller(&mut self, echo: Arc<super::EchoCanceller>) {
+        self.echo = echo;
     }
 }
 
@@ -841,6 +851,7 @@ mod tests {
             diag: CallbackDiag { callbacks: 0, underrun: 0, partial: 0, none: 0, peak: 0.0, buf_depth: 0 },
             pb_state: PlaybackState { last_sample: 0.0, in_underrun: false, ramp_pos: 0, underrun_samples: 0 },
             mixed_buf: Vec::new(),
+            echo: Arc::default(),
         };
         let mut played = Vec::new();
         for frames in [512, 441, 1, 1024, 333].into_iter().cycle().take(50) {
