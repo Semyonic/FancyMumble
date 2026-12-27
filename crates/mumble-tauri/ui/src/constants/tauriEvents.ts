@@ -51,6 +51,8 @@ export enum TauriEvent {
   StateChanged = "state-changed",
   StreamPopoutState = "stream-popout-state",
   TxAudioHealth = "tx-audio-health",
+  /** Playback opened a new output stream. */
+  AudioOutputOpened = "audio-output-opened",
   TypingIndicator = "typing-indicator",
   UnreadChanged = "unread-changed",
   UserTalking = "user-talking",

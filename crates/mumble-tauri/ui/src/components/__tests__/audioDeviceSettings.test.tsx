@@ -9,6 +9,13 @@ const saveMock = vi.fn<(settings: unknown) => Promise<void>>();
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
 }));
+let outputOpened: () => void;
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: (_event: string, handler: () => void) => {
+    outputOpened = handler;
+    return Promise.resolve(() => {});
+  },
+}));
 vi.mock("../../preferencesStorage", () => ({
   saveAudioSettings: (settings: unknown) => saveMock(settings),
 }));
@@ -140,15 +147,26 @@ describe("audio settings", () => {
     expect(applied()).toHaveLength(1);
   });
 
-  it("tells why a device could not be used, until another one works", async () => {
+  it("tells why a device could not be used, until one works", async () => {
     const { result } = await open();
+    const choose = async (selected_output_device: string | null) => {
+      act(() => result.current.patch({ selected_output_device }));
+      await pass(0);
+    };
     applyResult = () => Promise.reject(new Error("device busy"));
-    act(() => result.current.patch({ selected_output_device: "Broken" }));
-    await pass(0);
+    await choose("Broken");
     expect(result.current.error).toContain("device busy");
+
     applyResult = () => Promise.resolve();
-    act(() => result.current.patch({ selected_output_device: null }));
-    await pass(0);
+    act(() => result.current.patch({ output_volume: 0.4 }));
+    await pass(400);
+    expect(result.current.error).toContain("device busy");
+    await choose(null);
+    expect(result.current.error).toBeNull();
+
+    applyResult = () => Promise.reject(new Error("device busy"));
+    await choose("Broken");
+    act(() => outputOpened());
     expect(result.current.error).toBeNull();
   });
 });

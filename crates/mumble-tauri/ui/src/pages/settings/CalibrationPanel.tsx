@@ -419,17 +419,20 @@ export function CalibrationPanel({
 
   const toggleTest = useCallback(async () => {
     if (testingRef.current) {
+      testingRef.current = false;
       await invoke("stop_mic_test").catch(() => {});
       setTesting(false);
-      testingRef.current = false;
       amplitudeRef.current = { rms: 0, peak: 0 };
       setAmpTick((t) => t + 1);
     } else {
+      // Set before the microphone is open, which can take seconds: a second
+      // click or closing the page has to stop a test that is still starting.
+      testingRef.current = true;
       try {
         await invoke("start_mic_test");
-        setTesting(true);
-        testingRef.current = true;
+        setTesting(testingRef.current);
       } catch (e) {
+        testingRef.current = false;
         console.error("Mic test failed:", e);
       }
     }

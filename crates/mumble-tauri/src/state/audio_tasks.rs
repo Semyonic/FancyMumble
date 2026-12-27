@@ -59,6 +59,48 @@ impl Drop for TalkingGuard {
     }
 }
 
+/// The microphone level test.
+///
+/// Opening a microphone can take seconds, so a test can be stopped or
+/// replaced before it has started.
+#[derive(Default)]
+pub(crate) struct MicTest {
+    /// From start to stop, even while no microphone could be opened.
+    wanted: bool,
+    run: u64,
+    task: Option<tauri::async_runtime::JoinHandle<()>>,
+}
+
+impl MicTest {
+    /// End the current test and return the number of the new one.
+    pub(super) fn begin(&mut self) -> u64 {
+        self.stop();
+        self.wanted = true;
+        self.run
+    }
+
+    /// Keep `task`, unless test `run` was stopped or replaced meanwhile.
+    pub(super) fn started(&mut self, run: u64, task: tauri::async_runtime::JoinHandle<()>) {
+        if self.run == run {
+            self.task = Some(task);
+        } else {
+            task.abort();
+        }
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.wanted = false;
+        self.run += 1;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+
+    pub(super) fn is_wanted(&self) -> bool {
+        self.wanted
+    }
+}
+
 /// Context passed into [`outbound_audio_loop`] for telemetry and recovery.
 pub(super) struct OutboundLoopContext {
     pub handle: ClientHandle,
@@ -732,6 +774,41 @@ mod tests {
         let mut watch = InputTargetWatch::default();
         let targets = [Some("Headset"), None, None, Some("Headset"), Some("Headset")];
         assert_eq!(observe(&mut watch, &targets), [false, false, false, true, false]);
+    }
+
+    /// A mic test task; the receiver fails once the task is gone.
+    fn mic_test_task() -> (tauri::async_runtime::JoinHandle<()>, tokio::sync::oneshot::Receiver<()>) {
+        let (open, gone) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _microphone = open;
+            std::future::pending::<()>().await;
+        });
+        (tauri::async_runtime::JoinHandle::Tokio(task), gone)
+    }
+
+    #[tokio::test]
+    async fn a_mic_test_stopped_while_it_opens_does_not_keep_the_microphone() {
+        let mut test = MicTest::default();
+        let run = test.begin();
+        test.stop();
+        let (task, gone) = mic_test_task();
+        test.started(run, task);
+        assert!(gone.await.is_err(), "microphone closed");
+        assert!(!test.is_wanted());
+    }
+
+    #[tokio::test]
+    async fn only_the_latest_of_two_mic_tests_survives() {
+        let mut test = MicTest::default();
+        let (first, second) = (test.begin(), test.begin());
+        let (new_task, mut new_gone) = mic_test_task();
+        let (old_task, old_gone) = mic_test_task();
+        test.started(second, new_task);
+        test.started(first, old_task);
+        assert!(old_gone.await.is_err());
+        assert!(new_gone.try_recv().is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Empty));
+        test.stop();
+        assert!(new_gone.await.is_err());
     }
 
     #[test]

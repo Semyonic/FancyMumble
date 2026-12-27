@@ -118,7 +118,8 @@ impl AudioCapture for RodioCapture {
 
     fn start(&mut self) -> Result<()> {
         let builder = MicrophoneBuilder::new();
-        let selected = super::devices::rodio_input_to_open(self.device_name.as_deref());
+        let selected = super::devices::rodio_input_to_open(self.device_name.as_deref())
+            .map_err(|e| Error::InvalidState(format!("Open microphone: {e}")))?;
         debug!(
             "rodio capture: wanted {:?}, opening {}",
             self.device_name,
@@ -625,7 +626,7 @@ impl super::MixingPlayback for RodioMixingPlayback {
         let builder = rodio::stream::DeviceSinkBuilder::from_device(device)
             .map_err(|e| Error::InvalidState(format!("Open output device: {e}")))?;
         let err_slot = self.stream_error.clone();
-        let device_sink = builder
+        let mut device_sink = builder
             .with_error_callback(move |err| {
                 if !super::is_fatal_stream_error(&err) {
                     debug!("rodio output underrun: {err}");
@@ -638,8 +639,9 @@ impl super::MixingPlayback for RodioMixingPlayback {
             })
             .open_stream()
             .map_err(|e| Error::InvalidState(format!("Open output stream: {e}")))?;
+        device_sink.log_on_drop(false);
         let mixer = device_sink.mixer().clone();
-        self.opened_output = Some(opened_output);
+        self.opened_output = Some(super::devices::confirm_opened(opened_output));
 
         let cfg = device_sink.config();
         info!(
@@ -668,9 +670,7 @@ impl super::MixingPlayback for RodioMixingPlayback {
 
     fn stop(&mut self) -> Result<()> {
         self.running.store(false, Ordering::Relaxed);
-        if let Some(mut sink) = self._device_sink.take() {
-            sink.log_on_drop(false);
-        }
+        self._device_sink = None;
         if let Ok(mut bufs) = self.buffers.lock() {
             bufs.values_mut().for_each(VecDeque::clear);
         }

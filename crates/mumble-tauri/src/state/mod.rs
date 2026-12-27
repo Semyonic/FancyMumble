@@ -106,7 +106,7 @@ pub(super) struct AudioPipelineState {
     pub input_volume_handle: Option<Arc<AtomicU32>>,
     pub output_volume_handle: Option<Arc<AtomicU32>>,
     pub speaker_volumes: SpeakerVolumes,
-    pub mic_test_handle: Option<tauri::async_runtime::JoinHandle<()>>,
+    pub mic_test: audio_tasks::MicTest,
     pub latency_test_handle: Option<tauri::async_runtime::JoinHandle<()>>,
     pub voice_replay_handle: Option<tauri::async_runtime::JoinHandle<()>>,
     pub voice_replay_stop: Option<tokio::sync::watch::Sender<bool>>,
@@ -351,7 +351,11 @@ impl AppState {
     /// Every open session plus the default one that new sessions copy.
     fn all_sessions(&self) -> Vec<Arc<Mutex<SharedState>>> {
         let mut sessions = self.registry.sessions();
-        sessions.push(Arc::clone(&self.default_inner));
+        for session in [Arc::clone(&self.default_inner), self.inner.snapshot()] {
+            if !sessions.iter().any(|known| Arc::ptr_eq(known, &session)) {
+                sessions.push(session);
+            }
+        }
         sessions
     }
 
@@ -560,6 +564,32 @@ mod tests {
         assert_eq!(devices(state.fresh_session_state()), wanted, "next connection");
         state.reset_to_default();
         assert_eq!(devices(state.inner.snapshot()), wanted, "after the last disconnect");
+    }
+
+    #[test]
+    fn a_microphone_chosen_while_voice_is_starting_is_not_forgotten() {
+        let state = AppState::new();
+        // Voice counts as inactive until its devices are open.
+        assert_eq!(state.voice_state(), VoiceState::Inactive);
+        let chosen = AudioSettings { selected_device: Some("Headset Mic".into()), ..AudioSettings::default() };
+        let (outbound, _, _) = state.set_audio_settings(chosen.clone()).expect("ok");
+        assert!(outbound, "restart_outbound waits for the start and then checks");
+        let (outbound, _, _) = state.set_audio_settings(chosen).expect("ok");
+        assert!(!outbound, "nothing changed");
+    }
+
+    #[test]
+    fn volume_also_changes_on_a_connection_in_the_background() {
+        let state = AppState::new();
+        let background = register_idle_session(&state);
+        let front = register_idle_session(&state);
+        state.switch_active_to(front).expect("ok");
+        let volume = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let session = state.registry.session(background).expect("session");
+        session.lock().expect("lock").audio.output_volume_handle = Some(Arc::clone(&volume));
+
+        let _ = state.set_audio_settings(AudioSettings { output_volume: 0.25, ..AudioSettings::default() });
+        assert_eq!(f32::from_bits(volume.load(std::sync::atomic::Ordering::Relaxed)), 0.25);
     }
 
     #[tokio::test]

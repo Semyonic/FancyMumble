@@ -7,7 +7,7 @@
 //! handful of virtual devices) while asking for its ID takes microseconds.
 //! Descriptions are therefore cached until the set of device IDs changes.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -84,6 +84,10 @@ fn scan(found: Vec<(String, Device)>, ids: Vec<String>, previous: Option<Scan>) 
         let Ok(description) = device.description() else {
             continue;
         };
+        // ALSA's sink for nothing; rodio does not open it as a microphone.
+        if description.driver() == Some("null") {
+            continue;
+        }
         let info = DeviceInfo {
             id,
             name: full_name(&description).to_owned(),
@@ -96,14 +100,14 @@ fn scan(found: Vec<(String, Device)>, ids: Vec<String>, previous: Option<Scan>) 
             outputs.push(info);
         }
     }
-    make_names_unique(&mut inputs);
-    make_names_unique(&mut outputs);
-    let same_devices = previous.filter(|p| p.ids == ids);
+    let known = |direction| previous.as_ref().map_or(&[][..], |p| p.devices(direction));
+    make_names_unique(&mut inputs, known(Direction::Input));
+    make_names_unique(&mut outputs, known(Direction::Output));
     Scan {
-        settled: same_devices
+        settled: previous
             .as_ref()
-            .is_some_and(|p| p.settled || p.scanned_at.elapsed() >= SETTLE_TIME),
-        rodio_inputs: same_devices.and_then(|p| p.rodio_inputs),
+            .is_some_and(|p| p.ids == ids && (p.settled || p.scanned_at.elapsed() >= SETTLE_TIME)),
+        rodio_inputs: None,
         ids,
         inputs,
         outputs,
@@ -118,17 +122,30 @@ fn full_name(description: &DeviceDescription) -> &str {
     long.map_or_else(|| description.name(), String::as_str)
 }
 
-/// Number devices that share a name.  Ordered by ID, so the numbers do not
-/// depend on the order in which the OS lists the devices.
-fn make_names_unique(devices: &mut [DeviceInfo]) {
-    let mut order: Vec<usize> = (0..devices.len()).collect();
-    order.sort_by(|&a, &b| devices[a].id.cmp(&devices[b].id));
-    let mut seen: HashMap<String, u32> = HashMap::new();
-    for i in order {
-        let count = seen.entry(devices[i].name.clone()).or_default();
-        *count += 1;
-        if *count > 1 {
-            devices[i].name = format!("{} ({count})", devices[i].name);
+/// Number devices that share a name.
+///
+/// A device keeps its name while it is connected, so that plugging in a second
+/// one of the same kind does not redirect what the user has selected.  New
+/// ones are numbered by ID, not in the order the OS happens to list them.
+fn make_names_unique(devices: &mut [DeviceInfo], known: &[DeviceInfo]) {
+    let mut taken = HashSet::new();
+    let mut new = Vec::new();
+    for (i, device) in devices.iter_mut().enumerate() {
+        match known.iter().find(|k| k.id == device.id && k.short_name == device.short_name) {
+            Some(same) => {
+                device.name.clone_from(&same.name);
+                let _ = taken.insert(same.name.clone());
+            }
+            None => new.push(i),
+        }
+    }
+    new.sort_by(|&a, &b| devices[a].id.cmp(&devices[b].id));
+    for i in new {
+        let plain = devices[i].name.clone();
+        let mut number = 1;
+        while !taken.insert(devices[i].name.clone()) {
+            number += 1;
+            devices[i].name = format!("{plain} ({number})");
         }
     }
 }
@@ -140,8 +157,25 @@ fn find<'a>(devices: &'a [DeviceInfo], name: &str) -> Option<&'a DeviceInfo> {
         .or_else(|| devices.iter().find(|d| d.short_name == name))
 }
 
+#[cfg(not(windows))]
 fn device_id(device: &Device) -> Option<String> {
     device.id().ok().map(|id| id.to_string())
+}
+
+/// cpal's own `Device::id` leaks its string on Windows (0.17.3), and the IDs
+/// are asked for every second.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "the string has to be freed by hand")]
+fn device_id(device: &Device) -> Option<String> {
+    let cpal::platform::DeviceInner::Wasapi(endpoint) = device.as_inner();
+    // SAFETY: `GetId` returns a NUL-terminated string that belongs to the
+    // caller.  It is copied before it is freed, and freed exactly once.
+    unsafe {
+        let id = endpoint.immdevice().GetId().ok()?;
+        let copy = id.to_string().ok();
+        windows_sys::Win32::System::Com::CoTaskMemFree(id.0.cast::<std::ffi::c_void>());
+        copy
+    }
 }
 
 fn connected() -> Vec<(String, Device)> {
@@ -228,13 +262,24 @@ pub(crate) fn output_to_open(selected: Option<&str>) -> Option<(Device, OpenedOu
     Some((device, opened))
 }
 
+/// Call once the stream is open: cpal looks up the default after us, and it
+/// can have changed in between.
+pub(crate) fn confirm_opened(mut opened: OpenedOutput) -> OpenedOutput {
+    opened.moves_with_default |=
+        cfg!(target_os = "macos") && default_id(Direction::Output).as_ref() == Some(&opened.device);
+    opened
+}
+
 /// The selected microphone for rodio, or `None` to open the system default.
-pub(crate) fn rodio_input_to_open(selected: Option<&str>) -> Option<Input> {
-    let id = selected_id(Direction::Input, selected)?;
+/// Fails when the device is connected but rodio does not list it (yet).
+pub(crate) fn rodio_input_to_open(selected: Option<&str>) -> Result<Option<Input>, String> {
+    let Some(id) = selected_id(Direction::Input, selected) else {
+        return Ok(None);
+    };
     if default_id(Direction::Input).as_ref() == Some(&id) {
-        return None;
+        return Ok(None);
     }
-    with_scan(false, |scan| {
+    let input = with_scan(false, |scan| {
         scan.rodio_inputs
             .get_or_insert_with(|| {
                 available_inputs()
@@ -246,13 +291,20 @@ pub(crate) fn rodio_input_to_open(selected: Option<&str>) -> Option<Input> {
             .iter()
             .find(|(found, _)| *found == id)
             .map(|(_, input)| input.clone())
-    })
+    });
+    if input.is_none() {
+        forget();
+        return Err("the microphone is not ready yet".into());
+    }
+    Ok(input)
 }
 
-/// Drop the cache after a device failed to open: one that was replugged
-/// between two scans has the same ID but a new handle.
+/// Scan again on the next use, after a device failed to open: one that was
+/// replugged between two scans has the same ID but a new handle.
 pub(crate) fn forget() {
-    *SCAN.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    if let Some(ref mut scan) = *SCAN.lock().unwrap_or_else(PoisonError::into_inner) {
+        scan.ids.clear();
+    }
 }
 
 #[cfg(test)]
@@ -274,7 +326,7 @@ mod tests {
             device("a", "Monitor", "Monitor"),
             device("c", "Headset", "Headset"),
         ];
-        make_names_unique(&mut devices);
+        make_names_unique(&mut devices, &[]);
         let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["Monitor (2)", "Monitor", "Headset"]);
         assert_eq!(id_of(&devices, "Monitor").as_deref(), Some("a"));
@@ -285,9 +337,25 @@ mod tests {
     fn numbers_do_not_depend_on_the_order_of_the_list() {
         let mut one = [device("a", "Monitor", "Monitor"), device("b", "Monitor", "Monitor")];
         let mut other = [one[1].clone(), one[0].clone()];
-        make_names_unique(&mut one);
-        make_names_unique(&mut other);
+        make_names_unique(&mut one, &[]);
+        make_names_unique(&mut other, &[]);
         assert_eq!(id_of(&one, "Monitor (2)"), id_of(&other, "Monitor (2)"));
+    }
+
+    #[test]
+    fn a_connected_device_keeps_its_name_when_its_twin_comes_and_goes() {
+        let mut alone = [device("b", "Monitor", "Monitor")];
+        make_names_unique(&mut alone, &[]);
+        assert_eq!(id_of(&alone, "Monitor").as_deref(), Some("b"));
+
+        let mut both = [device("a", "Monitor", "Monitor"), device("b", "Monitor", "Monitor")];
+        make_names_unique(&mut both, &alone);
+        assert_eq!(id_of(&both, "Monitor").as_deref(), Some("b"), "selection stays on b");
+        assert_eq!(id_of(&both, "Monitor (2)").as_deref(), Some("a"));
+
+        let mut only_a = [device("a", "Monitor", "Monitor")];
+        make_names_unique(&mut only_a, &both);
+        assert_eq!(id_of(&only_a, "Monitor (2)").as_deref(), Some("a"), "still selected");
     }
 
     #[test]

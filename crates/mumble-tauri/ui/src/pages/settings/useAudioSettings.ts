@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { TauriEvent } from "../../constants/tauriEvents";
 import type { AudioSettings } from "../../types";
 import { saveAudioSettings } from "../../preferencesStorage";
 
@@ -50,11 +52,15 @@ export function useAudioSettings() {
     const previous = applied.current;
     if (!previous || previous === settings) return;
 
+    const deviceChanged =
+      previous.selected_device !== settings.selected_device ||
+      previous.selected_output_device !== settings.selected_output_device;
     const apply = () => {
       pendingApply.current = null;
       applied.current = settings;
       invoke("set_audio_settings", { settings }).then(
-        () => setError(null),
+        // Moving a slider does not make a broken device work.
+        () => { if (deviceChanged) setError(null); },
         (e) => setError(String(e)),
       );
       saveAudioSettings(settings).catch((e) =>
@@ -63,12 +69,17 @@ export function useAudioSettings() {
     };
     pendingApply.current = apply;
 
-    const deviceChanged =
-      previous.selected_device !== settings.selected_device ||
-      previous.selected_output_device !== settings.selected_output_device;
     const timer = setTimeout(apply, deviceChanged ? 0 : APPLY_DELAY_MS);
     return () => clearTimeout(timer);
   }, [settings]);
+
+  // The backend keeps trying a device that did not open.
+  useEffect(() => {
+    const unlisten = listen(TauriEvent.AudioOutputOpened, () => setError(null));
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, []);
 
   // Closing the page must not drop a change that is still waiting.
   useEffect(() => () => pendingApply.current?.(), []);

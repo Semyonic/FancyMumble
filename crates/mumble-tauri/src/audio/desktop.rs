@@ -737,6 +737,7 @@ impl super::MixingPlayback for CpalMixingPlayback {
             .map_err(|e| Error::InvalidState(e.to_string()))?;
 
         self.stream = Some(stream);
+        self.opened_output = super::devices::confirm_opened(self.opened_output.clone());
         Ok(())
     }
 

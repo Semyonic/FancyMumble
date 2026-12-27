@@ -217,7 +217,7 @@ pub(crate) fn set_user_volume(state: tauri::State<'_, AppState>, session: u32, v
 /// freeze the window for seconds.
 #[tauri::command]
 pub(crate) async fn start_mic_test(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    state.start_mic_test()
+    state.start_mic_test().inspect_err(|_| state.stop_mic_test())
 }
 
 /// Stop monitoring the microphone.

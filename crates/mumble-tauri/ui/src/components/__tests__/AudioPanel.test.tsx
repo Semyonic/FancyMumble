@@ -340,6 +340,29 @@ describe("Calibrate", () => {
     expect(screen.getByRole("button", { name: "Calibrate" })).toBeTruthy();
   });
 
+  it("stops a test that is still opening the microphone on a second click or on unmount", async () => {
+    let opened: () => void = () => {};
+    invokeMock.mockImplementation((cmd) =>
+      cmd === "start_mic_test"
+        ? new Promise((resolve) => { opened = () => resolve(undefined); })
+        : Promise.resolve(undefined),
+    );
+    const calls = (name: string) => invokeMock.mock.calls.filter(([cmd]) => cmd === name).length;
+    const click = () =>
+      act(async () => { fireEvent.click(screen.getByRole("button", { name: "Calibrate" })); });
+
+    const { unmount } = renderPanel({ auto_input_sensitivity: true });
+    await click();
+    await click();
+    expect([calls("start_mic_test"), calls("stop_mic_test")]).toEqual([1, 1]);
+    await act(async () => opened());
+    expect(screen.queryByText("Stop")).toBeNull();
+
+    await click();
+    unmount();
+    expect([calls("start_mic_test"), calls("stop_mic_test")]).toEqual([2, 2]);
+  });
+
   it("calls stop_mic_test on unmount while active", async () => {
     const { unmount } = renderPanel({ auto_input_sensitivity: true });
     await act(async () => {
