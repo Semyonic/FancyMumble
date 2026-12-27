@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 use mumble_protocol::audio::encoder::EncodedPacket;
 use mumble_protocol::event::EventHandler;
 use mumble_protocol::message::{ControlMessage, UdpMessage};
+use mumble_protocol::proto::mumble_udp;
 
 use super::handler::{self, EventEmitter, HandlerContext};
 use super::types::*;
@@ -106,6 +107,34 @@ impl EventEmitter for TauriEmitter {
     }
 }
 
+/// Decode one inbound audio packet into the mixer and track who is talking.
+///
+/// Returns the new talking state of the sender when it changed.  A packet may
+/// carry no Opus data when it only marks the end of a transmission.
+fn receive_audio(state: &mut super::AudioPipelineState, audio: &mumble_udp::Audio) -> Option<bool> {
+    let mixer = state.mixer.as_mut()?;
+    let session = audio.sender_session;
+
+    if !audio.opus_data.is_empty() {
+        let packet = EncodedPacket {
+            data: audio.opus_data.clone(),
+            sequence: audio.frame_number,
+            frame_samples: 960,
+        };
+        if let Err(e) = mixer.feed(session, &packet) {
+            warn!("inbound audio decode error: {e}");
+        }
+    }
+
+    if audio.is_terminator {
+        mixer.reset_speaker(session);
+        mixer.remove_inactive_speakers();
+        state.talking_sessions.remove(&session).then_some(false)
+    } else {
+        state.talking_sessions.insert(session).then_some(true)
+    }
+}
+
 /// Implements `EventHandler` to receive protocol events and push them
 /// to the React frontend via Tauri's event system.
 pub(super) struct TauriEventHandler {
@@ -177,28 +206,7 @@ impl EventHandler for TauriEventHandler {
                 if state.conn.epoch != self.epoch {
                     break 'action None;
                 }
-                let Some(ref mut mixer) = state.audio.mixer else {
-                    break 'action None;
-                };
-
-                if !audio.opus_data.is_empty() {
-                    let packet = EncodedPacket {
-                        data: audio.opus_data.clone(),
-                        sequence: audio.frame_number,
-                        frame_samples: 960,
-                    };
-                    if let Err(e) = mixer.feed(session, &packet) {
-                        warn!("inbound audio decode error: {e}");
-                    }
-                }
-
-                if is_terminator {
-                    mixer.reset_speaker(session);
-                    mixer.remove_inactive_speakers();
-                    state.audio.talking_sessions.remove(&session).then_some(false)
-                } else {
-                    state.audio.talking_sessions.insert(session).then_some(true)
-                }
+                receive_audio(&mut state.audio, audio)
             };
             // SharedState lock is released here.
 
@@ -351,7 +359,7 @@ fn stamp_server_id(payload: &mut serde_json::Value, id: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::stamp_server_id;
+    use super::{receive_audio, stamp_server_id};
     use serde_json::json;
 
     #[test]
@@ -387,27 +395,37 @@ mod tests {
     }
 
     #[test]
-    fn empty_opus_terminator_resets_speaker_and_talking_state() {
+    fn empty_terminator_ends_talking_and_keeps_queued_audio() {
+        use mumble_protocol::audio::encoder::{AudioEncoder, OpusEncoder, OpusEncoderConfig};
         use mumble_protocol::audio::mixer::{AudioMixer, SpeakerBuffers};
-        use mumble_protocol::audio::sample::AudioFormat;
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex};
+        use mumble_protocol::audio::sample::{AudioFormat, AudioFrame};
+        use mumble_protocol::proto::mumble_udp;
 
-        let bufs: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
-        let mut mixer = AudioMixer::new(bufs, AudioFormat::MONO_48KHZ_F32);
-        let mut talking = std::collections::HashSet::new();
-        let _ = talking.insert(42);
+        let format = AudioFormat::MONO_48KHZ_F32;
+        let mut encoder = OpusEncoder::new(OpusEncoderConfig::default(), format).expect("encoder");
+        let samples: Vec<u8> = (0..960)
+            .flat_map(|i| (0.3 * (i as f32 * 0.05).sin()).to_ne_bytes())
+            .collect();
+        let frame = AudioFrame { data: samples, format, sequence: 0, is_silent: false };
+        let opus = encoder.encode(&frame).expect("encode");
 
-        let opus_empty = true;
-        let is_terminator = true;
-        if !opus_empty {
-            unreachable!();
-        }
-        if is_terminator {
-            mixer.reset_speaker(42);
-            mixer.remove_inactive_speakers();
-            assert_eq!(talking.remove(&42).then_some(false), Some(false));
-        }
-        assert!(!talking.contains(&42));
+        let buffers = SpeakerBuffers::default();
+        let mut state = crate::state::AudioPipelineState {
+            mixer: Some(AudioMixer::new(buffers.clone(), format)),
+            ..Default::default()
+        };
+        let speech = mumble_udp::Audio { sender_session: 42, opus_data: opus.data, ..Default::default() };
+        let end = mumble_udp::Audio { sender_session: 42, is_terminator: true, frame_number: 2, ..Default::default() };
+
+        assert_eq!(receive_audio(&mut state, &speech), Some(true));
+        assert_eq!(receive_audio(&mut state, &speech), None, "already talking");
+        let queued = |b: &SpeakerBuffers| b.lock().expect("lock").get(&42).map_or(0, |q| q.len());
+        let before = queued(&buffers);
+        assert!(before > 0);
+
+        assert_eq!(receive_audio(&mut state, &end), Some(false));
+        assert!(state.talking_sessions.is_empty());
+        assert_eq!(queued(&buffers), before, "the last word must still be played");
+        assert_eq!(receive_audio(&mut state, &end), None, "a repeated terminator changes nothing");
     }
 }
