@@ -73,9 +73,8 @@ function renderPanel(overrides: Partial<AudioSettings> = {}, isExpert = false) {
   const settings = makeSettings(overrides);
   const result = render(
     <AudioPanel
-      devices={[]}
-      outputDevices={[]}
       settings={settings}
+      error={null}
       onChange={onChange}
       isExpert={isExpert}
       useRodioBackend={false}

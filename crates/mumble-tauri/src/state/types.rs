@@ -977,11 +977,21 @@ pub struct PhotoEntry {
 
 // --- Audio device type --------------------------------------------
 
-/// An available audio input device.
+/// A connected audio device.
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioDevice {
+    /// Unique within its list; this is what the settings store.
     pub name: String,
+    /// Name that earlier versions stored.
+    pub short_name: String,
     pub is_default: bool,
+}
+
+/// All connected audio devices.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AudioDevices {
+    pub inputs: Vec<AudioDevice>,
+    pub outputs: Vec<AudioDevice>,
 }
 
 /// User-configurable audio settings.

@@ -3,7 +3,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 import type {
-  AudioDevice,
   AudioSettings,
   CryptoStats,
   NoiseSuppressionAlgorithm,
@@ -22,6 +21,7 @@ import { Toggle, SliderField } from "./SharedControls";
 import { DenoiserAdvancedControls } from "./DenoiserAdvancedControls";
 import { ActivationModeSelector } from "./ActivationModeSelector";
 import { CalibrationPanel } from "./CalibrationPanel";
+import { DeviceSelect, useAudioDevices } from "./DeviceSelect";
 import { RadioCardGroup, type RadioCardOption } from "../../components/elements/RadioCardGroup";
 import styles from "./SettingsPage.module.css";
 import panelStyles from "./AudioPanel.module.css";
@@ -137,17 +137,16 @@ function AudioStatsSection() {
 }
 
 export function AudioPanel({
-  devices,
-  outputDevices,
   settings,
+  error,
   onChange,
   isExpert,
   useRodioBackend,
   onToggleAudioBackend,
 }: Readonly<{
-  devices: AudioDevice[];
-  outputDevices: AudioDevice[];
   settings: AudioSettings;
+  /** Why the last change could not be applied. */
+  error: string | null;
   onChange: (patch: Partial<AudioSettings>) => void;
   isExpert: boolean;
   useRodioBackend: boolean;
@@ -155,6 +154,7 @@ export function AudioPanel({
 }>) {
   const { t } = useTranslation("settings");
   const tStr = t as (key: string) => string;
+  const devices = useAudioDevices();
   const denoiserOptions = buildDenoiserOptions(tStr);
   const [availableAlgorithms, setAvailableAlgorithms] = useState<
     NoiseSuppressionAlgorithm[]
@@ -173,28 +173,23 @@ export function AudioPanel({
     <>
       <h2 className={styles.panelTitle}>{t("audio.panelTitle")}</h2>
 
+      {error && (
+        <p className={styles.error} role="alert">
+          {t("audio.applyFailed", { error })}
+        </p>
+      )}
+
       {/* -- Input & Output Devices (side by side) ---------- */}
       <section className={styles.section}>
         <div className={panelStyles.deviceColumns}>
           <div className={panelStyles.deviceColumn}>
             <h3 className={styles.sectionTitle}>{t("audio.inputDevice")}</h3>
-            <select
-              className={styles.select}
-              value={settings.selected_device ?? ""}
-              onChange={(e) =>
-                onChange({
-                  selected_device: e.target.value === "" ? null : e.target.value,
-                })
-              }
-            >
-              <option value="">{t("audio.systemDefault")}</option>
-              {devices.map((d, i) => (
-                <option key={`in-${i}-${d.name}`} value={d.name}>
-                  {d.name}
-                  {d.is_default ? ` ${t("audio.deviceDefault")}` : ""}
-                </option>
-              ))}
-            </select>
+            <DeviceSelect
+              label={t("audio.inputDevice")}
+              devices={devices?.inputs}
+              selected={settings.selected_device}
+              onSelect={(name) => onChange({ selected_device: name })}
+            />
             <SliderField
               label={t("audio.microphoneVolume")}
               min={0}
@@ -208,24 +203,12 @@ export function AudioPanel({
 
           <div className={panelStyles.deviceColumn}>
             <h3 className={styles.sectionTitle}>{t("audio.outputDevice")}</h3>
-            <select
-              className={styles.select}
-              value={settings.selected_output_device ?? ""}
-              onChange={(e) =>
-                onChange({
-                  selected_output_device:
-                    e.target.value === "" ? null : e.target.value,
-                })
-              }
-            >
-              <option value="">{t("audio.systemDefault")}</option>
-              {outputDevices.map((d, i) => (
-                <option key={`out-${i}-${d.name}`} value={d.name}>
-                  {d.name}
-                  {d.is_default ? ` ${t("audio.deviceDefault")}` : ""}
-                </option>
-              ))}
-            </select>
+            <DeviceSelect
+              label={t("audio.outputDevice")}
+              devices={devices?.outputs}
+              selected={settings.selected_output_device}
+              onSelect={(name) => onChange({ selected_output_device: name })}
+            />
             <SliderField
               label={t("audio.speakerVolume")}
               min={0}

@@ -31,6 +31,9 @@ use mumble_protocol::error::Result;
 mod desktop;
 
 #[cfg(not(target_os = "android"))]
+pub(crate) mod devices;
+
+#[cfg(not(target_os = "android"))]
 mod rodio_desktop;
 
 #[cfg(target_os = "android")]
@@ -135,8 +138,8 @@ pub trait MixingPlayback: Send + 'static {
     fn callback_ticks(&self) -> Option<u64> {
         None
     }
-    /// Display name of the output device currently opened by this stream.
-    fn opened_device_name(&self) -> Option<String> {
+    /// The output device this stream was opened on, if the backend knows.
+    fn opened_output(&self) -> Option<OpenedOutput> {
         None
     }
     /// Attach a shared atomic hint of the remote sender's packet duration
@@ -179,27 +182,42 @@ pub(crate) fn is_fatal_stream_error(err: &cpal::StreamError) -> bool {
     !matches!(err, cpal::StreamError::BufferUnderrun)
 }
 
-/// Query the OS default input device name on desktop.
-#[cfg(not(target_os = "android"))]
-pub(crate) fn default_input_device_name() -> Option<String> {
-    use cpal::traits::{DeviceTrait, HostTrait};
-    cpal::default_host()
-        .default_input_device()
-        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
+/// Where an output stream was opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedOutput {
+    /// ID of the device.
+    pub device: String,
+    /// The OS silently moves this stream when the default output changes.
+    pub moves_with_default: bool,
 }
 
-/// Query the OS default output device name on desktop.
-#[cfg(not(target_os = "android"))]
-pub(crate) fn default_output_device_name() -> Option<String> {
-    use cpal::traits::{DeviceTrait, HostTrait};
-    cpal::default_host()
-        .default_output_device()
-        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
+/// Where output streams belong right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutputRoute {
+    /// ID of the selected device, or of the default while that is missing.
+    pub target: String,
+    /// ID of the OS default output.
+    pub default: Option<String>,
 }
 
-/// Android routes audio itself, so there is no default device to follow.
+impl OpenedOutput {
+    /// Whether a stream opened here is still playing on the right device.
+    pub(crate) fn is_on(&self, route: &OutputRoute) -> bool {
+        let moved_away = self.moves_with_default
+            && route.default.as_ref().is_some_and(|default| *default != self.device);
+        self.device == route.target && !moved_away
+    }
+}
+
+/// The output that should be in use right now, or `None` if there is none.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn output_route(selected: Option<&str>) -> Option<OutputRoute> {
+    devices::output_route(selected)
+}
+
+/// Android routes audio itself.
 #[cfg(target_os = "android")]
-pub(crate) fn default_output_device_name() -> Option<String> {
+pub(crate) fn output_route(_selected: Option<&str>) -> Option<OutputRoute> {
     None
 }
 

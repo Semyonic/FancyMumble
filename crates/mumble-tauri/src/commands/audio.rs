@@ -2,88 +2,46 @@
 //! latency test and recording.
 
 use crate::audio;
-use crate::state::{self, AppState, AudioDevice, AudioSettings, VoiceState};
+use crate::state::types::AudioDevices;
+use crate::state::{self, AppState, AudioSettings, VoiceState};
 
-/// List available audio input devices (microphones).
-/// Only available on desktop (cpal is not supported on Android).
+/// List the connected microphones and speakers.
+///
+/// Cheap while nothing was plugged in or out, so the UI can poll it.
+/// `refresh` describes every device again.  Empty on Android, which picks
+/// the device itself.
+#[tauri::command]
+pub(crate) async fn get_audio_devices(refresh: bool) -> Result<AudioDevices, String> {
+    // A sync command would freeze the window: it runs on the main thread, and
+    // describing the devices can take half a second.
+    tokio::task::spawn_blocking(move || list_audio_devices(refresh))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(not(target_os = "android"))]
-#[tauri::command]
-pub(crate) fn get_audio_devices() -> Vec<AudioDevice> {
-    use cpal::traits::{DeviceTrait, HostTrait};
+fn list_audio_devices(refresh: bool) -> AudioDevices {
+    use audio::devices::{list, Direction};
 
-    let host = cpal::default_host();
-    let default_name = host
-        .default_input_device()
-        .and_then(|d| {
-            d.description()
-                .ok()
-                .map(|desc| desc.name().to_string())
-        });
-
-    host.input_devices()
-        .map(|devices| {
-            devices
-                .filter_map(|d| {
-                    let name = d
-                        .description()
-                        .ok()
-                        .map(|desc| desc.name().to_string())?;
-                    Some(AudioDevice {
-                        name: name.clone(),
-                        is_default: default_name.as_deref() == Some(&name),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let describe = |direction, refresh| {
+        list(direction, refresh)
+            .into_iter()
+            .map(|(info, is_default)| state::AudioDevice {
+                name: info.name,
+                short_name: info.short_name,
+                is_default,
+            })
+            .collect()
+    };
+    AudioDevices {
+        inputs: describe(Direction::Input, refresh),
+        outputs: describe(Direction::Output, false),
+    }
 }
 
-/// Stub: on Android, return an empty device list.
 #[cfg(target_os = "android")]
-#[tauri::command]
-pub(crate) fn get_audio_devices() -> Vec<AudioDevice> {
-    Vec::new()
-}
-
-/// List available audio output devices (speakers/headphones).
-/// Only available on desktop (cpal is not supported on Android).
-#[cfg(not(target_os = "android"))]
-#[tauri::command]
-pub(crate) fn get_output_devices() -> Vec<AudioDevice> {
-    use cpal::traits::{DeviceTrait, HostTrait};
-
-    let host = cpal::default_host();
-    let default_name = host
-        .default_output_device()
-        .and_then(|d| {
-            d.description()
-                .ok()
-                .map(|desc| desc.name().to_string())
-        });
-
-    host.output_devices()
-        .map(|devices| {
-            devices
-                .filter_map(|d| {
-                    let name = d
-                        .description()
-                        .ok()
-                        .map(|desc| desc.name().to_string())?;
-                    Some(AudioDevice {
-                        name: name.clone(),
-                        is_default: default_name.as_deref() == Some(&name),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Stub: on Android, return an empty device list.
-#[cfg(target_os = "android")]
-#[tauri::command]
-pub(crate) fn get_output_devices() -> Vec<AudioDevice> {
-    Vec::new()
+fn list_audio_devices(_refresh: bool) -> AudioDevices {
+    AudioDevices::default()
 }
 
 /// Get current audio settings.
@@ -122,21 +80,19 @@ pub(crate) async fn set_audio_settings(
     settings: AudioSettings,
 ) -> Result<(), String> {
     let force_tcp = settings.force_tcp_audio;
+    let mic_changed = state.audio_settings().selected_device != settings.selected_device;
     let (needs_outbound, needs_inbound, force_tcp_changed) = state
         .set_audio_settings(settings)
         .unwrap_or((false, false, false));
 
     if force_tcp_changed {
-        if let Ok(inner) = state.inner.snapshot().lock() {
-            if let Some(ref handle) = inner.conn.client_handle {
-                handle.set_force_tcp(force_tcp);
-            }
-        }
+        state.set_force_tcp(force_tcp);
     }
-    // A broken microphone must not keep the output device from changing.
+    // One broken device must not keep the others from changing.
+    let mic_test = if mic_changed { state.restart_mic_test() } else { Ok(()) };
     let outbound = if needs_outbound { state.restart_outbound().await } else { Ok(()) };
-    let inbound = if needs_inbound { state.restart_inbound() } else { Ok(()) };
-    outbound.and(inbound)
+    let inbound = if needs_inbound { state.restart_inbound().await } else { Ok(()) };
+    outbound.and(inbound).and(mic_test)
 }
 
 /// Switch the desktop audio backend at runtime.
@@ -256,8 +212,11 @@ pub(crate) fn set_user_volume(state: tauri::State<'_, AppState>, session: u32, v
 }
 
 /// Start monitoring the microphone and emitting amplitude events.
+///
+/// `async`, because opening a Bluetooth microphone on the main thread would
+/// freeze the window for seconds.
 #[tauri::command]
-pub(crate) fn start_mic_test(state: tauri::State<'_, AppState>) -> Result<(), String> {
+pub(crate) async fn start_mic_test(state: tauri::State<'_, AppState>) -> Result<(), String> {
     state.start_mic_test()
 }
 

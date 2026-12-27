@@ -720,8 +720,16 @@ export interface DebugStats {
 // --- Audio / Voice ------------------------------------------------
 
 export interface AudioDevice {
+  /** Unique within its list; this is what the settings store. */
   name: string;
+  /** Name that earlier versions stored. */
+  short_name: string;
   is_default: boolean;
+}
+
+export interface AudioDevices {
+  inputs: AudioDevice[];
+  outputs: AudioDevice[];
 }
 
 export interface AudioSettings {

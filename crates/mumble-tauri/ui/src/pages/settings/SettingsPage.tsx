@@ -4,8 +4,8 @@ import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { load } from "../../utils/store";
-import type { AudioDevice, AudioSettings, FancyProfile, UserMode, TimeFormat, DateFormat, NumberFormat, WelcomeMessageDisplay } from "../../types";
-import { getPreferences, updatePreferences, getSavedAudioSettings, saveAudioSettings } from "../../preferencesStorage";
+import type { FancyProfile, UserMode, TimeFormat, DateFormat, NumberFormat, WelcomeMessageDisplay } from "../../types";
+import { getPreferences, updatePreferences } from "../../preferencesStorage";
 import { serializeProfile, dataUrlToBytes } from "../../profileFormat";
 import { setKlipyApiKey } from "../../components/chat/gif/klipyConfig";
 import { useAppStore } from "../../store";
@@ -19,6 +19,7 @@ import {
 import { loadProfileData, saveProfileData, migrateProfilesToIdentities } from "./profileData";
 import { ProfilePanel } from "./ProfilePanel";
 import { AudioPanel } from "./AudioPanel";
+import { useAudioSettings } from "./useAudioSettings";
 import { ShortcutsPanel } from "./ShortcutsPanel";
 import { AdvancedPanel } from "./AdvancedPanel";
 import { PrivacyPanel } from "./PrivacyPanel";
@@ -44,27 +45,6 @@ import styles from "./SettingsPage.module.css";
 // -- Types & constants ----------------------------------------------
 
 type Tab = "profile" | "voice" | "shortcuts" | "identities" | "advanced" | "personalize" | "localization" | "notifications" | "privacy" | "channels-roles" | "plugins";
-
-const DEFAULT_AUDIO: AudioSettings = {
-  selected_device: null,
-  auto_gain: true,
-  vad_threshold: 0.3,
-  max_gain_db: 15,
-  noise_gate_close_ratio: 0.8,
-  hold_frames: 15,
-  push_to_talk: false,
-  push_to_talk_key: null,
-  bitrate_bps: 72000,
-  frame_size_ms: 20,
-  noise_suppression: true,
-  denoiser_algorithm: "rnnoise",
-  denoiser_params: {},
-  selected_output_device: null,
-  input_volume: 1,
-  output_volume: 1,
-  auto_input_sensitivity: false,
-  force_tcp_audio: false,
-};
 
 const PERSONALIZATION_DEFAULTS: PersonalizationData = {
   chatBgOriginal: null,
@@ -161,10 +141,7 @@ export default function SettingsPage() {
     : BASE_TABS;
 
   // Audio
-  const [devices, setDevices] = useState<AudioDevice[]>([]);
-  const [outputDevices, setOutputDevices] = useState<AudioDevice[]>([]);
-  const [audioSettings, setAudioSettings] =
-    useState<AudioSettings>(DEFAULT_AUDIO);
+  const { settings: audioSettings, patch: patchAudio, error: audioError } = useAudioSettings();
   const initialLoadDone = useRef(false);
 
   // Preferences
@@ -212,35 +189,12 @@ export default function SettingsPage() {
   // Notification sounds
   const [notificationSounds, setNotificationSounds] = useState(DEFAULT_NOTIFICATION_SOUNDS);
 
-  const [loadError, setLoadError] = useState<string | null>(null);
   const [profileError, setProfileError] = useState<string | null>(null);
 
   // -- Load everything on mount ------------------------------------
 
   useEffect(() => {
     (async () => {
-      try {
-        const [devs, outDevs, cfg, saved] = await Promise.all([
-          invoke<AudioDevice[]>("get_audio_devices"),
-          invoke<AudioDevice[]>("get_output_devices"),
-          invoke<AudioSettings>("get_audio_settings"),
-          getSavedAudioSettings(),
-        ]);
-        setDevices(devs);
-        setOutputDevices(outDevs);
-        // Merge: persisted settings take precedence over backend defaults.
-        const merged = saved ? { ...cfg, ...saved } : cfg;
-        setAudioSettings(merged);
-        // Push merged settings to the backend so it picks up persisted values.
-        if (saved) {
-          invoke("set_audio_settings", { settings: merged }).catch((e) =>
-            console.error("Restore audio settings error:", e),
-          );
-        }
-      } catch (e) {
-        setLoadError(String(e));
-      }
-
       try {
         const prefs = await getPreferences();
         setUserMode(prefs.userMode);
@@ -353,23 +307,6 @@ export default function SettingsPage() {
     };
   }, []);
 
-  // -- Auto-save audio settings (debounced) ------------------------
-
-  useEffect(() => {
-    if (!initialLoadDone.current) return;
-    const timer = setTimeout(async () => {
-      try {
-        await Promise.all([
-          invoke("set_audio_settings", { settings: audioSettings }),
-          saveAudioSettings(audioSettings),
-        ]);
-      } catch (e) {
-        console.error("Auto-save audio settings error:", e);
-      }
-    }, 400);
-    return () => clearTimeout(timer);
-  }, [audioSettings]);
-
   // -- Auto-save personalization (debounced) -----------------------
 
   useEffect(() => {
@@ -438,10 +375,6 @@ export default function SettingsPage() {
   }, [profile, bio, avatarDataUrl, isConnected, connectedCertLabel, activeIdentity]);
 
   // -- Handlers ----------------------------------------------------
-
-  const patchAudio = useCallback((patch: Partial<AudioSettings>) => {
-    setAudioSettings((prev) => ({ ...prev, ...patch }));
-  }, []);
 
   const patchProfile = useCallback((patch: Partial<FancyProfile>) => {
     setProfile((prev) => ({ ...prev, ...patch }));
@@ -761,7 +694,6 @@ export default function SettingsPage() {
     >
       {/* Content */}
       <main className={styles.content} ref={contentRef}>
-        {loadError && <p className={styles.error}>{loadError}</p>}
 
         {tab === "profile" && (
             <ProfilePanel
@@ -785,9 +717,8 @@ export default function SettingsPage() {
 
           {tab === "voice" && (
             <AudioPanel
-              devices={devices}
-              outputDevices={outputDevices}
               settings={audioSettings}
+              error={audioError}
               onChange={patchAudio}
               isExpert={userMode !== "normal"}
               useRodioBackend={useRodioBackend}

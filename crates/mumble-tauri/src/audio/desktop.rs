@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use tracing::{debug, error, warn};
 
 use mumble_protocol::audio::capture::AudioCapture;
@@ -61,30 +61,8 @@ impl CpalCapture {
     /// * `frame_size` - samples per channel per frame (480 for Mumble).
     /// * `volume` - shared atomic volume multiplier (f32 bits as u32).
     pub fn new(device_name: Option<&str>, frame_size: usize, volume: Arc<AtomicU32>) -> Result<Self> {
-        let host = cpal::default_host();
-
-        let device = if let Some(name) = device_name {
-            match host
-                .input_devices()
-                .map_err(|e| Error::InvalidState(e.to_string()))?
-                .find(|d| {
-                    d.description()
-                        .ok()
-                        .map(|desc| desc.name().to_string())
-                        .as_deref()
-                        == Some(name)
-                }) {
-                Some(d) => d,
-                None => {
-                    warn!("cpal capture: selected input device '{name}' not found, falling back to default");
-                    host.default_input_device()
-                        .ok_or_else(|| Error::InvalidState("No default input device".into()))?
-                }
-            }
-        } else {
-            host.default_input_device()
-                .ok_or_else(|| Error::InvalidState("No default input device".into()))?
-        };
+        let device = super::devices::input_to_open(device_name)
+            .ok_or_else(|| Error::InvalidState("No input device".into()))?;
 
         // Use the device's preferred channel count, rate, and format so
         // WASAPI shared-mode and Bluetooth HFP mics open cleanly.
@@ -416,7 +394,7 @@ pub struct CpalMixingPlayback {
     speaker_volumes: mumble_protocol::audio::mixer::SpeakerVolumes,
     stream_error: Arc<Mutex<Option<String>>>,
     callback_ticks: Arc<AtomicU64>,
-    opened_device: Option<String>,
+    opened_output: super::OpenedOutput,
     observed_packet_samples: Arc<AtomicUsize>,
 }
 
@@ -549,32 +527,8 @@ impl CpalMixingPlayback {
         buffers: mumble_protocol::audio::mixer::SpeakerBuffers,
         speaker_volumes: mumble_protocol::audio::mixer::SpeakerVolumes,
     ) -> Result<Self> {
-        let host = cpal::default_host();
-        let device = if let Some(name) = device_name {
-            match host
-                .output_devices()
-                .map_err(|e| Error::InvalidState(e.to_string()))?
-                .find(|d| {
-                    d.description()
-                        .ok()
-                        .map(|desc| desc.name() == name)
-                        .unwrap_or(false)
-                }) {
-                Some(d) => d,
-                None => {
-                    warn!("cpal playback: selected output device '{name}' not found, falling back to default");
-                    host.default_output_device()
-                        .ok_or_else(|| Error::InvalidState("No default output device".into()))?
-                }
-            }
-        } else {
-            host.default_output_device()
-                .ok_or_else(|| Error::InvalidState("No default output device".into()))?
-        };
-        let opened_device = device
-            .description()
-            .ok()
-            .map(|desc| desc.name().to_string());
+        let (device, opened_output) = super::devices::output_to_open(device_name)
+            .ok_or_else(|| Error::InvalidState("No output device".into()))?;
 
         Ok(Self {
             stream: None,
@@ -584,7 +538,7 @@ impl CpalMixingPlayback {
             speaker_volumes,
             stream_error: Arc::new(Mutex::new(None)),
             callback_ticks: Arc::new(AtomicU64::new(0)),
-            opened_device,
+            opened_output,
             observed_packet_samples: Arc::new(AtomicUsize::new(960)),
         })
     }
@@ -802,8 +756,8 @@ impl super::MixingPlayback for CpalMixingPlayback {
         Some(self.callback_ticks.load(Ordering::Relaxed))
     }
 
-    fn opened_device_name(&self) -> Option<String> {
-        self.opened_device.clone()
+    fn opened_output(&self) -> Option<super::OpenedOutput> {
+        Some(self.opened_output.clone())
     }
 
     fn set_observed_packet_samples(&mut self, packet_samples: Arc<AtomicUsize>) {

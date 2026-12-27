@@ -20,7 +20,7 @@ use mumble_protocol::audio::capture::AudioCapture;
 use mumble_protocol::audio::mixer::{SpeakerBuffers, SpeakerVolumes};
 use mumble_protocol::audio::sample::{AudioFormat, AudioFrame};
 use mumble_protocol::error::{Error, Result};
-use rodio::microphone::{available_inputs, MicrophoneBuilder};
+use rodio::microphone::MicrophoneBuilder;
 use rodio::source::Source;
 use tracing::{debug, error, info, trace, warn};
 
@@ -68,15 +68,6 @@ impl RodioCapture {
             pending: Vec::with_capacity(frame_size * 2),
             device_name: device_name.map(str::to_owned),
         })
-    }
-
-    /// Look up an input device by display name (as returned by
-    /// `get_audio_devices`).  Returns `None` if no matching device is
-    /// found, in which case the caller should fall back to the
-    /// default device.
-    fn find_input_by_name(name: &str) -> Option<rodio::microphone::Input> {
-        let inputs = available_inputs().ok()?;
-        inputs.into_iter().find(|i| i.to_string() == name)
     }
 }
 
@@ -126,29 +117,18 @@ impl AudioCapture for RodioCapture {
     }
 
     fn start(&mut self) -> Result<()> {
-        let device_builder = MicrophoneBuilder::new();
-        let with_device = if let Some(name) = self.device_name.as_deref() {
-            match Self::find_input_by_name(name) {
-                Some(input) => {
-                    debug!("rodio capture: using selected input device '{name}'");
-                    device_builder
-                        .device(input)
-                        .map_err(|e| Error::InvalidState(format!("Open input '{name}': {e}")))?
-                }
-                None => {
-                    warn!(
-                        "rodio capture: selected input device '{name}' not found, falling back to default"
-                    );
-                    device_builder
-                        .default_device()
-                        .map_err(|e| Error::InvalidState(format!("No input device: {e}")))?
-                }
-            }
-        } else {
-            device_builder
-                .default_device()
-                .map_err(|e| Error::InvalidState(format!("No input device: {e}")))?
-        };
+        let builder = MicrophoneBuilder::new();
+        let selected = super::devices::rodio_input_to_open(self.device_name.as_deref());
+        debug!(
+            "rodio capture: wanted {:?}, opening {}",
+            self.device_name,
+            if selected.is_some() { "it" } else { "the system default" },
+        );
+        let with_device = match selected {
+            Some(input) => builder.device(input).inspect_err(|_| super::devices::forget()),
+            None => builder.default_device(),
+        }
+        .map_err(|e| Error::InvalidState(format!("Open microphone: {e}")))?;
         let builder = with_device
             .default_config()
             .map_err(|e| Error::InvalidState(format!("Input config: {e}")))?
@@ -607,7 +587,7 @@ pub struct RodioMixingPlayback {
     device_name: Option<String>,
     stream_error: Arc<Mutex<Option<String>>>,
     callback_ticks: Arc<AtomicU64>,
-    opened_device: Option<String>,
+    opened_output: Option<super::OpenedOutput>,
     observed_packet_samples: Arc<AtomicUsize>,
 }
 
@@ -627,22 +607,8 @@ impl RodioMixingPlayback {
             device_name: device_name.map(str::to_owned),
             stream_error: Arc::new(Mutex::new(None)),
             callback_ticks: Arc::new(AtomicU64::new(0)),
-            opened_device: None,
+            opened_output: None,
             observed_packet_samples: Arc::new(AtomicUsize::new(960)),
-        })
-    }
-
-    /// Look up a cpal output device by description name (matching the
-    /// names returned by `get_output_devices`).
-    fn find_output_by_name(name: &str) -> Option<cpal::Device> {
-        use cpal::traits::{DeviceTrait, HostTrait};
-        let host = cpal::default_host();
-        host.output_devices().ok()?.find(|d| {
-            d.description()
-                .ok()
-                .map(|desc| desc.name().to_string())
-                .as_deref()
-                == Some(name)
         })
     }
 }
@@ -654,29 +620,10 @@ impl super::MixingPlayback for RodioMixingPlayback {
         }
         self.callback_ticks.store(0, Ordering::Relaxed);
 
-        let (builder, resolved_name) = if let Some(name) = self.device_name.as_deref() {
-            match Self::find_output_by_name(name) {
-                Some(device) => {
-                    debug!("rodio playback: using selected output device '{name}'");
-                    let b = rodio::stream::DeviceSinkBuilder::from_device(device).map_err(|e| {
-                        Error::InvalidState(format!("Open output '{name}': {e}"))
-                    })?;
-                    (b, Some(name.to_string()))
-                }
-                None => {
-                    warn!(
-                        "rodio playback: selected output device '{name}' not found, falling back to default"
-                    );
-                    let b = rodio::stream::DeviceSinkBuilder::from_default_device()
-                        .map_err(|e| Error::InvalidState(format!("Open output device: {e}")))?;
-                    (b, super::default_output_device_name())
-                }
-            }
-        } else {
-            let b = rodio::stream::DeviceSinkBuilder::from_default_device()
-                .map_err(|e| Error::InvalidState(format!("Open output device: {e}")))?;
-            (b, super::default_output_device_name())
-        };
+        let (device, opened_output) = super::devices::output_to_open(self.device_name.as_deref())
+            .ok_or_else(|| Error::InvalidState("No output device".into()))?;
+        let builder = rodio::stream::DeviceSinkBuilder::from_device(device)
+            .map_err(|e| Error::InvalidState(format!("Open output device: {e}")))?;
         let err_slot = self.stream_error.clone();
         let device_sink = builder
             .with_error_callback(move |err| {
@@ -692,12 +639,13 @@ impl super::MixingPlayback for RodioMixingPlayback {
             .open_stream()
             .map_err(|e| Error::InvalidState(format!("Open output stream: {e}")))?;
         let mixer = device_sink.mixer().clone();
-        self.opened_device = resolved_name;
+        self.opened_output = Some(opened_output);
 
         let cfg = device_sink.config();
         info!(
-            "rodio playback opened: device={:?}, device_rate={} Hz, channels={}",
-            self.opened_device,
+            "rodio playback opened: wanted={:?}, opened={:?}, device_rate={} Hz, channels={}",
+            self.device_name,
+            self.opened_output,
             cfg.sample_rate().get(),
             cfg.channel_count().get(),
         );
@@ -737,8 +685,8 @@ impl super::MixingPlayback for RodioMixingPlayback {
         Some(self.callback_ticks.load(Ordering::Relaxed))
     }
 
-    fn opened_device_name(&self) -> Option<String> {
-        self.opened_device.clone()
+    fn opened_output(&self) -> Option<super::OpenedOutput> {
+        self.opened_output.clone()
     }
 
     fn set_observed_packet_samples(&mut self, packet_samples: Arc<AtomicUsize>) {

@@ -49,6 +49,14 @@ impl Registry {
         self.inner.lock().ok().and_then(|g| g.active)
     }
 
+    /// Every registered session, in no particular order.
+    pub(crate) fn sessions(&self) -> Vec<Arc<Mutex<SharedState>>> {
+        self.inner
+            .lock()
+            .map(|guard| guard.sessions.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Look up a specific session's [`SharedState`] handle by id.
     pub(crate) fn session(&self, id: ServerId) -> Option<Arc<Mutex<SharedState>>> {
         self.inner.lock().ok()?.sessions.get(&id).cloned()

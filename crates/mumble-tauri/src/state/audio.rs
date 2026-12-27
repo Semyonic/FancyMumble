@@ -24,40 +24,54 @@ impl AppState {
 
     /// Update audio settings.
     ///
-    /// If any pipeline-relevant setting changed while voice is active,
-    /// the outbound pipeline is automatically restarted.
+    /// Returns which pipelines of the active session have to be restarted:
+    /// `(outbound, inbound, force_tcp)`.
     /// Volume changes are applied live via atomic handles (no restart).
     pub fn set_audio_settings(&self, settings: super::types::AudioSettings) -> Option<(bool, bool, bool)> {
-        let (old_settings, voice_active, listening) = {
-            let __session = self.inner.snapshot();
-            let state = __session.lock().ok()?;
+        use std::sync::atomic::Ordering;
+
+        let active = self.inner.snapshot();
+        let restarts = {
+            let mut state = active.lock().ok()?;
+            let audio = &mut state.audio;
+            if let Some(ref h) = audio.input_volume_handle {
+                h.store(settings.input_volume.to_bits(), Ordering::Relaxed);
+            }
+            if let Some(ref h) = audio.output_volume_handle {
+                h.store(settings.output_volume.to_bits(), Ordering::Relaxed);
+            }
+            let old = std::mem::replace(&mut audio.settings, settings.clone());
             (
-                state.audio.settings.clone(),
-                state.audio.voice_state == VoiceState::Active,
-                state.audio.voice_state != VoiceState::Inactive,
+                audio.voice_state == VoiceState::Active && old.needs_pipeline_restart(&settings),
+                audio.voice_state != VoiceState::Inactive && old.needs_inbound_restart(&settings),
+                old.force_tcp_audio != settings.force_tcp_audio,
             )
         };
 
-        let restart_outbound = voice_active && old_settings.needs_pipeline_restart(&settings);
-        let restart_inbound = listening && old_settings.needs_inbound_restart(&settings);
-        let force_tcp_changed = old_settings.force_tcp_audio != settings.force_tcp_audio;
-
-        // Update live volume handles (no pipeline restart needed).
-        if let Ok(state) = self.inner.snapshot().lock() {
-            use std::sync::atomic::Ordering;
-            if let Some(ref h) = state.audio.input_volume_handle {
-                h.store(settings.input_volume.to_bits(), Ordering::Relaxed);
+        // The settings belong to the app, not to one connection.  Without this
+        // the next connection (and every other open one) keeps the old devices
+        // until the app is restarted.
+        for session in self.all_sessions() {
+            if Arc::ptr_eq(&session, &active) {
+                continue;
             }
-            if let Some(ref h) = state.audio.output_volume_handle {
-                h.store(settings.output_volume.to_bits(), Ordering::Relaxed);
+            if let Ok(mut state) = session.lock() {
+                state.audio.settings = settings.clone();
             }
         }
 
-        if let Ok(mut state) = self.inner.snapshot().lock() {
-            state.audio.settings = settings;
-        }
+        Some(restarts)
+    }
 
-        Some((restart_outbound, restart_inbound, force_tcp_changed))
+    /// Tell every connection whether voice has to go through TCP.
+    pub fn set_force_tcp(&self, force: bool) {
+        for session in self.all_sessions() {
+            if let Ok(state) = session.lock() {
+                if let Some(ref handle) = state.conn.client_handle {
+                    handle.set_force_tcp(force);
+                }
+            }
+        }
     }
 
     /// Get current voice state.
@@ -417,12 +431,12 @@ mod voice_pipeline {
 
         /// Move playback to the output device from the current settings.
         ///
-        /// Decoders are kept.  When the device cannot be opened, the watchdog
-        /// keeps retrying.  Does not take `voice_transition`: opening a
-        /// Bluetooth output can take seconds, and mute must not wait for it.
-        pub fn restart_inbound(&self) -> Result<(), String> {
-            info!("restart_inbound: reopening the output device");
-            recover_inbound_playback(&self.inner.snapshot())
+        /// When the device cannot be opened the old one keeps playing and the
+        /// watchdog keeps retrying.  Does not take `voice_transition`: opening
+        /// a Bluetooth output can take seconds, and mute must not wait for it.
+        pub async fn restart_inbound(&self) -> Result<(), String> {
+            info!("restart_inbound: changing the output device");
+            recover_inbound_playback(self.inner.snapshot(), Reopen::Moved).await
         }
 
         fn spawn_inbound_watchdog(&self) {
@@ -785,6 +799,16 @@ mod voice_pipeline {
             Ok(())
         }
 
+        /// Move a running mic test to the microphone from the current settings.
+        pub fn restart_mic_test(&self) -> Result<(), String> {
+            let running = self
+                .inner
+                .snapshot()
+                .lock()
+                .is_ok_and(|state| state.audio.mic_test_handle.is_some());
+            if running { self.start_mic_test() } else { Ok(()) }
+        }
+
         /// Stop the mic test.
         pub fn stop_mic_test(&self) {
             if let Ok(mut state) = self.inner.snapshot().lock() {
@@ -1001,13 +1025,53 @@ mod voice_pipeline {
         }
     }
 
-    /// Recover the inbound playback stream without resetting `AudioMixer`
-    /// or per-speaker Opus decoders.
-    pub(in crate::state) fn recover_inbound_playback(
-        session: &Arc<std::sync::Mutex<crate::state::SharedState>>,
+    /// Why the output stream is replaced.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(in crate::state) enum Reopen {
+        /// It does not play any more.  Closed first, because some devices can
+        /// only be opened once.
+        Dead,
+        /// It may be on the wrong device.  Keeps playing until the new stream
+        /// is open, and stays if it already is on the right device.
+        Moved,
+    }
+
+    /// Replace the output stream without resetting `AudioMixer` or
+    /// per-speaker Opus decoders.
+    pub(in crate::state) async fn recover_inbound_playback(
+        session: Arc<std::sync::Mutex<crate::state::SharedState>>,
+        reopen: Reopen,
     ) -> Result<(), String> {
-        let old_playback;
-        let (selected_output, output_vol, speaker_buffers, speaker_volumes, observed_pkt) = {
+        let one_at_a_time = Arc::clone(&session.lock().map_err(|e| e.to_string())?.audio.playback_reopen);
+        let guard = match reopen {
+            Reopen::Moved => one_at_a_time.lock_owned().await,
+            // Somebody is already replacing the dead stream.
+            Reopen::Dead => match one_at_a_time.try_lock_owned() {
+                Ok(guard) => guard,
+                Err(_) => return Ok(()),
+            },
+        };
+        tokio::task::spawn_blocking(move || {
+            // Held to the end even if the caller is aborted meanwhile.
+            let _guard = guard;
+            replace_output_stream(&session, reopen)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    fn replace_output_stream(
+        session: &Arc<std::sync::Mutex<crate::state::SharedState>>,
+        reopen: Reopen,
+    ) -> Result<(), String> {
+        let selected_output = {
+            let state = session.lock().map_err(|e| e.to_string())?;
+            state.audio.settings.selected_output_device.clone()
+        };
+        let route = crate::audio::output_route(selected_output.as_deref());
+
+        let dead_playback;
+        let (output_vol, speaker_buffers, speaker_volumes, observed_pkt) = {
             let mut state = session.lock().map_err(|e| e.to_string())?;
             if state.audio.voice_state == VoiceState::Inactive {
                 return Ok(());
@@ -1023,14 +1087,22 @@ mod voice_pipeline {
                 .clone()
                 .unwrap_or_else(|| Arc::new(AtomicU32::new(state.audio.settings.output_volume.to_bits())));
             let speaker_volumes = state.audio.speaker_volumes.clone();
-            let selected_output = state.audio.settings.selected_output_device.clone();
-            old_playback = state.audio.mixing_playback.take();
-            (selected_output, output_vol, buffers, speaker_volumes, observed)
+            dead_playback = match reopen {
+                Reopen::Dead => state.audio.mixing_playback.take(),
+                Reopen::Moved => {
+                    let opened = state.audio.mixing_playback.as_ref().and_then(|pb| pb.opened_output());
+                    if opened.zip(route).is_some_and(|(opened, route)| opened.is_on(&route)) {
+                        return Ok(());
+                    }
+                    None
+                }
+            };
+            (output_vol, buffers, speaker_volumes, observed)
         };
         // Closing a stream can wait for its audio thread; do not hold up the
         // network loop, which needs the same lock for every voice packet.
-        if let Some(mut old) = old_playback {
-            let _ = old.stop();
+        if let Some(mut dead) = dead_playback {
+            let _ = dead.stop();
         }
 
         let recovered_buffers = Arc::clone(&speaker_buffers);
@@ -1065,8 +1137,9 @@ mod voice_pipeline {
             .playback_restarts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         drop(state);
-        // Only when the watchdog and a device change restarted at the same time.
-        drop(replaced);
+        if let Some(mut replaced) = replaced {
+            let _ = replaced.stop();
+        }
         Ok(())
     }
 
@@ -1440,4 +1513,4 @@ mod voice_pipeline {
     }
 }
 
-pub(super) use voice_pipeline::{build_outbound_pipeline, recover_inbound_playback};
+pub(super) use voice_pipeline::{build_outbound_pipeline, recover_inbound_playback, Reopen};

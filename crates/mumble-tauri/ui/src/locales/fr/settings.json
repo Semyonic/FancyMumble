@@ -49,6 +49,8 @@
     "outputDevice": "Périphérique de sortie",
     "systemDefault": "Système par défaut",
     "deviceDefault": "(défaut)",
+    "deviceMissing": "{{name}} (non connecté, périphérique système utilisé)",
+    "applyFailed": "La modification n'a pas pu être appliquée : {{error}}",
     "microphoneVolume": "Volume du microphone",
     "speakerVolume": "Volume des haut-parleurs",
     "activationMode": "Mode d'activation",

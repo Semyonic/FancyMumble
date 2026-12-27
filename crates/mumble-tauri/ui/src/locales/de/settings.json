@@ -49,6 +49,8 @@
     "outputDevice": "Ausgabegerät",
     "systemDefault": "Systemstandard",
     "deviceDefault": "(Standard)",
+    "deviceMissing": "{{name}} (nicht verbunden, Systemstandard aktiv)",
+    "applyFailed": "Die Änderung konnte nicht übernommen werden: {{error}}",
     "microphoneVolume": "Mikrofonlautstärke",
     "speakerVolume": "Lautsprecherlautstärke",
     "activationMode": "Aktivierungsmodus",

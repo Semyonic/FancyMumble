@@ -660,7 +660,6 @@ macro_rules! all_command_handlers {
             commands::public_servers::fetch_public_servers,
             commands::public_servers::fetch_file_server_capabilities,
             commands::audio::get_audio_devices,
-            commands::audio::get_output_devices,
             commands::audio::get_audio_settings,
             commands::audio::get_denoiser_param_specs,
             commands::audio::get_available_denoiser_algorithms,

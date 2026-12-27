@@ -98,6 +98,8 @@ pub(super) struct AudioPipelineState {
     pub mixing_playback: Option<Box<dyn crate::audio::MixingPlayback>>,
     pub inbound_watchdog_handle: Option<tokio::task::JoinHandle<()>>,
     pub playback_restarts: Arc<AtomicU32>,
+    /// Held while the output stream is being replaced.
+    pub playback_reopen: Arc<tokio::sync::Mutex<()>>,
     pub outbound_task_handle: Option<tokio::task::JoinHandle<()>>,
     /// Asks the outbound task to send the end of the speech and exit.
     pub outbound_stop: Arc<AtomicBool>,
@@ -346,6 +348,13 @@ impl AppState {
         }))
     }
 
+    /// Every open session plus the default one that new sessions copy.
+    fn all_sessions(&self) -> Vec<Arc<Mutex<SharedState>>> {
+        let mut sessions = self.registry.sessions();
+        sessions.push(Arc::clone(&self.default_inner));
+        sessions
+    }
+
     /// Switch the currently-active session to `target`.  Updates both
     /// the registry's `active` pointer and the `inner` swap so commands
     /// without an explicit `serverId` start operating on the new session.
@@ -527,6 +536,31 @@ mod tests {
         id
     }
 
+
+    #[test]
+    fn audio_settings_changed_while_connected_apply_to_every_other_connection() {
+        let state = AppState::new();
+        let first = register_idle_session(&state);
+        let background = register_idle_session(&state);
+        state.switch_active_to(first).expect("ok");
+
+        let headset = AudioSettings {
+            selected_device: Some("Headset Mic".into()),
+            selected_output_device: Some("Headset".into()),
+            ..AudioSettings::default()
+        };
+        let _ = state.set_audio_settings(headset.clone());
+
+        let devices = |session: Arc<Mutex<SharedState>>| {
+            let s = session.lock().expect("lock").audio.settings.clone();
+            (s.selected_device, s.selected_output_device)
+        };
+        let wanted = (headset.selected_device, headset.selected_output_device);
+        assert_eq!(devices(state.registry.session(background).expect("session")), wanted);
+        assert_eq!(devices(state.fresh_session_state()), wanted, "next connection");
+        state.reset_to_default();
+        assert_eq!(devices(state.inner.snapshot()), wanted, "after the last disconnect");
+    }
 
     #[tokio::test]
     async fn switch_active_with_voice_unknown_target_errors() {

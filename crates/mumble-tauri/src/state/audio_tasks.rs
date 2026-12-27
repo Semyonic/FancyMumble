@@ -101,6 +101,11 @@ pub(super) async fn outbound_audio_loop(
     )
     .with_playback_restarts(ctx.playback_restarts.clone())
     .with_transport_baseline(&TransportSnapshot::from_stats(&transport_stats));
+    // Asked before opening, so a change while the microphone opens is noticed.
+    #[cfg(not(target_os = "android"))]
+    let mut input_target = InputTargetWatch::default();
+    #[cfg(not(target_os = "android"))]
+    let _ = input_target.changed(Instant::now(), || ask_input_target(&ctx.audio_settings));
     let mut pipeline = Some(initial_pipeline);
     let mut next_recovery_at = start_initial_pipeline(&mut pipeline, &mut tracker).await;
 
@@ -110,8 +115,6 @@ pub(super) async fn outbound_audio_loop(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut stats = OutboundStats::default();
     let mut last_emit = Instant::now();
-    #[cfg(not(target_os = "android"))]
-    let mut default_input = DefaultInputWatch::new();
     let mut guard = TalkingGuard {
         app: ctx.app.clone(),
         session: ctx.own_session,
@@ -134,11 +137,9 @@ pub(super) async fn outbound_audio_loop(
         }
 
         #[cfg(not(target_os = "android"))]
-        if ctx.audio_settings.selected_device.is_none()
-            && default_input.changed(now, crate::audio::default_input_device_name)
-        {
-            warn!("outbound_audio: OS default input changed, restarting capture");
-            tracker.push_event("default_input_changed", "Default microphone changed, switching stream");
+        if input_target.changed(now, || ask_input_target(&ctx.audio_settings)) {
+            warn!("outbound_audio: a different microphone should be in use, restarting capture");
+            tracker.push_event("input_device_changed", "Microphone changed, switching stream");
             close_pipeline(&mut pipeline, &tx, &mut guard);
             next_recovery_at = Some(now);
         }
@@ -170,37 +171,63 @@ pub(super) async fn outbound_audio_loop(
     }
 }
 
-/// Notices when the OS default microphone changes while we follow it.
+/// Notices when a different microphone should be in use: the selected one was
+/// plugged in or out, or the OS default changed while we follow it.
 #[cfg(not(target_os = "android"))]
-struct DefaultInputWatch {
-    known: Option<String>,
-    last_check: Option<Instant>,
+#[derive(Default)]
+struct InputTargetWatch {
+    /// `None` until the first answer, which is only the baseline.
+    known: Option<Option<String>>,
+    asked_at: Option<Instant>,
+    answer: Option<tokio::sync::oneshot::Receiver<Option<String>>>,
 }
 
 #[cfg(not(target_os = "android"))]
-impl DefaultInputWatch {
-    const CHECK_INTERVAL: Duration = Duration::from_secs(2);
+impl InputTargetWatch {
+    const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
-    /// The first check only records the baseline, so it runs right away.
-    fn new() -> Self {
-        Self { known: None, last_check: None }
-    }
+    /// Never blocks: `ask` starts a query whose answer is picked up later.
+    fn changed(
+        &mut self,
+        now: Instant,
+        ask: impl FnOnce() -> tokio::sync::oneshot::Receiver<Option<String>>,
+    ) -> bool {
+        use tokio::sync::oneshot::error::TryRecvError;
 
-    /// `query` asks the OS and is only called when a check is due.  A missing
-    /// default (device unplugged, nothing else left) is not a change: the
-    /// comparison resumes with whatever device shows up next.
-    fn changed(&mut self, now: Instant, query: impl FnOnce() -> Option<String>) -> bool {
-        if self.last_check.is_some_and(|t| now.duration_since(t) < Self::CHECK_INTERVAL) {
-            return false;
+        if let Some(ref mut answer) = self.answer {
+            let current = match answer.try_recv() {
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Closed) => None,
+                Ok(current) => current,
+            };
+            self.answer = None;
+            return self.observe(current);
         }
-        self.last_check = Some(now);
-        let Some(current) = query() else {
-            return false;
-        };
-        let changed = self.known.as_ref().is_some_and(|known| *known != current);
-        self.known = Some(current);
-        changed
+        if self.asked_at.is_none_or(|t| now.duration_since(t) >= Self::CHECK_INTERVAL) {
+            self.asked_at = Some(now);
+            self.answer = Some(ask());
+        }
+        false
     }
+
+    /// Losing the last microphone is not a change, there is nothing to switch
+    /// to.  Getting one back is.
+    fn observe(&mut self, current: Option<String>) -> bool {
+        let known = self.known.replace(current.clone());
+        current.is_some() && known.is_some_and(|known| known != current)
+    }
+}
+
+/// Runs on its own thread, because describing a new device can take long and
+/// the outbound loop has to keep the audio flowing.
+#[cfg(not(target_os = "android"))]
+fn ask_input_target(settings: &AudioSettings) -> tokio::sync::oneshot::Receiver<Option<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let selected = settings.selected_device.clone();
+    drop(tokio::task::spawn_blocking(move || {
+        let _ = tx.send(crate::audio::devices::input_target(selected.as_deref()));
+    }));
+    rx
 }
 
 async fn start_initial_pipeline(
@@ -689,21 +716,33 @@ fn update_voice_activation_if_changed(
 mod tests {
     use super::*;
 
-    #[test]
-    fn default_input_watch_reports_each_change_once() {
-        let t0 = Instant::now();
-        let at = |secs| t0 + Duration::from_secs(secs);
-        let name = |n: &str| Some(n.to_string());
-        let mut watch = DefaultInputWatch::new();
+    fn observe(watch: &mut InputTargetWatch, targets: &[Option<&str>]) -> Vec<bool> {
+        targets.iter().map(|t| watch.observe(t.map(str::to_owned))).collect()
+    }
 
-        assert!(!watch.changed(at(0), || name("Built-in")), "first check is the baseline");
-        assert!(!watch.changed(at(1), || unreachable!("not due yet")));
-        assert!(watch.changed(at(2), || name("Headset")));
-        assert!(!watch.changed(at(4), || name("Headset")));
-        // Headset unplugged with no other microphone, then plugged in again: the
-        // slow retry reopens it, so this is not a change of the default.
-        assert!(!watch.changed(at(6), || None));
-        assert!(!watch.changed(at(8), || name("Headset")));
-        assert!(watch.changed(at(10), || name("Built-in")));
+    #[test]
+    fn each_microphone_change_is_reported_once() {
+        let mut watch = InputTargetWatch::default();
+        let targets = [Some("Built-in"), Some("Built-in"), Some("Headset"), Some("Headset"), Some("Built-in")];
+        assert_eq!(observe(&mut watch, &targets), [false, false, true, false, true]);
+    }
+
+    #[test]
+    fn the_only_microphone_is_reopened_when_it_comes_back() {
+        let mut watch = InputTargetWatch::default();
+        let targets = [Some("Headset"), None, None, Some("Headset"), Some("Headset")];
+        assert_eq!(observe(&mut watch, &targets), [false, false, false, true, false]);
+    }
+
+    #[test]
+    fn a_slow_device_query_does_not_hold_up_the_audio() {
+        let t0 = Instant::now();
+        let mut watch = InputTargetWatch { known: Some(Some("Built-in".into())), ..Default::default() };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(!watch.changed(t0, || rx));
+        // Still running long after the next check would be due: no second one.
+        assert!(!watch.changed(t0 + 5 * InputTargetWatch::CHECK_INTERVAL, || unreachable!("one at a time")));
+        assert!(tx.send(Some("Headset".into())).is_ok());
+        assert!(watch.changed(t0 + 6 * InputTargetWatch::CHECK_INTERVAL, || unreachable!("answer first")));
     }
 }

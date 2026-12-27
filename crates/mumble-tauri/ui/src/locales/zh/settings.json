@@ -49,6 +49,8 @@
     "outputDevice": "输出设备",
     "systemDefault": "系统默认",
     "deviceDefault": "（默认）",
+    "deviceMissing": "{{name}}（未连接，正在使用系统默认设备）",
+    "applyFailed": "无法应用更改：{{error}}",
     "microphoneVolume": "麦克风音量",
     "speakerVolume": "扬声器音量",
     "activationMode": "激活方式",

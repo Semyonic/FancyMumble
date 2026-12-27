@@ -49,6 +49,8 @@
     "outputDevice": "Output Device",
     "systemDefault": "System default",
     "deviceDefault": "(default)",
+    "deviceMissing": "{{name}} (not connected, using system default)",
+    "applyFailed": "The change could not be applied: {{error}}",
     "microphoneVolume": "Microphone Volume",
     "speakerVolume": "Speaker Volume",
     "activationMode": "Activation Mode",
