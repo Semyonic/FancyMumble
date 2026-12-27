@@ -414,21 +414,31 @@ mod tests {
     }
 
     #[test]
-    fn cbr_and_constrained_vbr_configure_cleanly() -> Result<()> {
+    fn cbr_packets_have_a_constant_size_and_vbr_packets_do_not() -> Result<()> {
         let fmt = AudioFormat::MONO_48KHZ_F32;
-        for (vbr, vbr_constraint) in [(false, true), (true, true)] {
-            let config = OpusEncoderConfig {
-                bitrate: 96_000,
-                frame_size: 960,
-                vbr,
-                vbr_constraint,
-                ..OpusEncoderConfig::default()
-            };
+        let packet_sizes = |vbr: bool| -> Result<std::collections::BTreeSet<usize>> {
+            let config = OpusEncoderConfig { bitrate: 64_000, frame_size: 960, vbr, ..Default::default() };
             let mut enc = OpusEncoder::new(config, fmt)?;
-            let frame = silent_frame(fmt, 960);
-            let pkt = enc.encode(&frame)?;
-            assert!(!pkt.data.is_empty());
-        }
+            // Alternate silence and noise, the hardest case for a rate limit.
+            let mut noise = 1_u32;
+            (0..40)
+                .map(|n| {
+                    let mut frame = silent_frame(fmt, 960);
+                    if n % 2 == 1 {
+                        frame.data = (0..960)
+                            .flat_map(|_| {
+                                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                (noise as f32 / u32::MAX as f32 - 0.5).to_ne_bytes()
+                            })
+                            .collect();
+                    }
+                    Ok(enc.encode(&frame)?.data.len())
+                })
+                .collect()
+        };
+        // 64 kbit/s for 20 ms = 160 bytes.
+        assert_eq!(packet_sizes(false)?.into_iter().collect::<Vec<_>>(), [160]);
+        assert!(packet_sizes(true)?.len() > 1);
         Ok(())
     }
 }

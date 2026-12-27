@@ -515,9 +515,19 @@ async fn tcp_writer_loop(
     mut outbound_rx: mpsc::Receiver<ControlMessage>,
 ) {
     while let Some(msg) = outbound_rx.recv().await {
-        if let Err(e) = tcp_writer.send(&msg).await {
-            error!("failed to send TCP message: {e}");
-            break;
+        // On a half-open connection the write blocks once the socket buffer is
+        // full.  The queue behind it then fills up and blocks the event loop,
+        // including the watchdog that is supposed to notice.
+        match tokio::time::timeout(TCP_SEND_TIMEOUT, tcp_writer.send(&msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                error!("failed to send TCP message: {e}");
+                break;
+            }
+            Err(_) => {
+                error!("TCP send blocked for {TCP_SEND_TIMEOUT:?}, closing the connection");
+                break;
+            }
         }
     }
 }
@@ -721,7 +731,8 @@ impl<H: EventHandler> EventLoopCtx<'_, H> {
                 trace!("handle_server_message: UDP message");
                 if let UdpMessage::Ping(p) = udp_msg {
                     let now = tokio::time::Instant::now();
-                    if !self.force_tcp && self.udp_liveness.on_udp_pong(self.transport_stats, now) {
+                    let usable = !self.force_tcp && self.udp_sender.is_some();
+                    if usable && self.udp_liveness.on_udp_pong(self.transport_stats, now) {
                         info!("UDP path confirmed by ping echo");
                         self.handler.on_audio_transport_changed(true);
                     }
@@ -933,6 +944,7 @@ impl UdpSender {
 }
 
 const TCP_RECV_TIMEOUT: Duration = Duration::from_secs(30);
+const TCP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the UDP path is probed with a ping.
 const UDP_PING_INTERVAL: Duration = Duration::from_secs(2);
 /// Unanswered pings before audio moves to the TCP tunnel.
@@ -966,7 +978,7 @@ struct UdpLivenessState {
 impl UdpLivenessState {
     /// Start confirming the path from scratch; one echo is enough.
     fn on_udp_started(&mut self) {
-        *self = Self { pongs_needed: 1, ..Self::default() };
+        *self = Self { pongs_needed: 1, in_fallback: self.in_fallback, ..Self::default() };
     }
 
     fn on_ping_sent(&mut self) {
@@ -1347,6 +1359,9 @@ async fn check_udp_liveness<H: EventHandler>(
                 udp_liveness,
             )
             .await;
+            if udp_sender.is_none() {
+                trigger_udp_fallback(udp_liveness, transport_stats, outbound_tx, protobuf_audio, handler);
+            }
         }
         return;
     }
@@ -1360,17 +1375,11 @@ async fn check_udp_liveness<H: EventHandler>(
         request_tunnelled_voice(outbound_tx, protobuf_audio);
     }
 
-    // A nonce mismatch looks like a dead path.  Resynchronise both directions
-    // once per outage and then about once a minute.
+    // A nonce mismatch looks like a dead path.  Ask for the server's nonce
+    // once per outage and then about once a minute.  The server asks for ours
+    // by itself when it cannot decrypt our packets.
     if !force_tcp && udp_liveness.missed_udp_pings % RESYNC_EVERY_MISSED_PINGS == 2 {
-        if let Some(sender) = udp_sender.as_ref() {
-            let _ = outbound_tx.try_send(ControlMessage::CryptSetup(mumble_tcp::CryptSetup {
-                key: None,
-                client_nonce: Some(sender.crypt.encrypt_iv().to_vec()),
-                server_nonce: None,
-            }));
-            let _ = outbound_tx.try_send(ControlMessage::CryptSetup(mumble_tcp::CryptSetup::default()));
-        }
+        let _ = outbound_tx.try_send(ControlMessage::CryptSetup(mumble_tcp::CryptSetup::default()));
     }
     // Pings continue on TCP too: they keep the NAT mapping, and with it the
     // address the server knows, alive.
@@ -1577,7 +1586,8 @@ async fn udp_reader_loop(
     outbound_tx: mpsc::Sender<ControlMessage>,
     transport_stats: Arc<OutboundTransportStats>,
 ) {
-    let mut buf = vec![0u8; 1024];
+    // The server's limit of 1024 bytes does not include the 4-byte crypt header.
+    let mut buf = vec![0u8; 2048];
     let mut consecutive_failures: u32 = 0;
     let mut last_resync_request = tokio::time::Instant::now()
         .checked_sub(Duration::from_secs(3))
@@ -2083,6 +2093,25 @@ mod tests {
             client.tick().await;
         }
         assert!(client.liveness.verified, "the server only accepts the address it learned first");
+    }
+
+    #[tokio::test]
+    async fn udp_starts_later_when_the_socket_cannot_be_opened_at_login() {
+        let mut server = FakeServer::bind("127.0.0.1:0".parse().unwrap()).await;
+        let reachable = server.socket.local_addr().unwrap();
+        // Port 0 is never a valid destination, so opening the path fails.
+        let mut client = Client::login("127.0.0.1:0".parse().unwrap()).await;
+        assert!(client.udp_sender.is_none());
+        client.tick().await;
+        assert!(client.in_fallback(), "the user must see that audio runs over TCP");
+
+        client.server_addr = reachable;
+        client.udp_config.server_port = reachable.port();
+        client.tick().await;
+        assert!(server.echo_ping().await);
+        client.receive().await;
+        assert!(client.liveness.verified);
+        assert!(!client.in_fallback());
     }
 
     #[tokio::test]

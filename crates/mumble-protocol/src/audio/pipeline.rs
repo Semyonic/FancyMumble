@@ -84,7 +84,6 @@ pub struct OutboundPipeline {
     /// Accumulation buffer used when capture delivers smaller DSP frames
     /// (e.g. 10 ms = 480 samples) than the encoder packet duration (20/40/60 ms).
     encode_accum: Vec<f32>,
-    accum_format: Option<AudioFormat>,
     accum_seq: u64,
 }
 
@@ -110,7 +109,6 @@ impl OutboundPipeline {
             encoder,
             was_talking: false,
             encode_accum: Vec::new(),
-            accum_format: None,
             accum_seq: 0,
         }
     }
@@ -201,23 +199,16 @@ impl OutboundPipeline {
                 self.encode_accum.clear();
                 return Ok(OutboundTick::Silence);
             }
-            self.was_talking = false;
             let remaining = target_total.saturating_sub(self.encode_accum.len());
             let samples = frame.as_f32_samples();
             let take = remaining.min(samples.len());
             self.encode_accum.extend_from_slice(&samples[..take]);
-            self.encode_accum.resize(target_total, 0.0);
-            let fmt = self.accum_format.unwrap_or(frame.format);
-            let seq = self.accum_seq;
-            let padded = build_f32_frame(&self.encode_accum, fmt, seq, true);
-            self.encode_accum.clear();
-            let packet = self.encoder.encode(&padded)?;
+            let packet = self.encode_terminator(frame.format, target_total)?;
             return Ok(OutboundTick::Terminator(packet));
         }
 
         self.was_talking = true;
         self.encode_accum.extend_from_slice(frame.as_f32_samples());
-        self.accum_format = Some(frame.format);
         self.accum_seq = frame.sequence;
 
         if self.encode_accum.len() < target_total {
@@ -228,6 +219,30 @@ impl OutboundPipeline {
         let pkt_frame = build_f32_frame(&chunk, frame.format, frame.sequence, false);
         let packet = self.encoder.encode(&pkt_frame)?;
         Ok(OutboundTick::Audio(packet))
+    }
+
+    /// Encode the buffered rest of the speech, padded with silence to a full
+    /// packet, as the last packet of the transmission.
+    fn encode_terminator(&mut self, format: AudioFormat, target_total: usize) -> Result<EncodedPacket> {
+        self.was_talking = false;
+        self.encode_accum.resize(target_total, 0.0);
+        let padded = build_f32_frame(&self.encode_accum, format, self.accum_seq, true);
+        self.encode_accum.clear();
+        self.encoder.encode(&padded)
+    }
+
+    /// End a transmission from our side (mute, push-to-talk release, device
+    /// switch).  Returns the packet to send as terminator, or `None` when
+    /// nobody was talking.
+    pub fn finish(&mut self) -> Result<Option<EncodedPacket>> {
+        let format = self.capture.format();
+        match self.encoder.frame_size_samples() {
+            Some(samples) if self.was_talking => {
+                let target_total = samples * usize::from(format.channels.max(1));
+                self.encode_terminator(format, target_total).map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Start the capture source.
@@ -246,7 +261,6 @@ impl OutboundPipeline {
         self.encoder.reset();
         self.was_talking = false;
         self.encode_accum.clear();
-        self.accum_format = None;
         self.accum_seq = 0;
     }
 
@@ -876,7 +890,7 @@ mod tests {
         let OutboundTick::Audio(p0) = pipeline.tick()? else {
             panic!("expected Audio packet on 6th 10ms frame");
         };
-        assert_eq!(p0.frame_samples, 2880);
+        assert_eq!(decoded_samples(&p0)?, 2880);
         assert_eq!(p0.sequence, 0);
 
         for _ in 0..5 {
@@ -885,7 +899,7 @@ mod tests {
         let OutboundTick::Audio(p1) = pipeline.tick()? else {
             panic!("expected Audio packet on 12th 10ms frame");
         };
-        assert_eq!(p1.frame_samples, 2880);
+        assert_eq!(decoded_samples(&p1)?, 2880);
         assert_eq!(p1.sequence, 6);
         Ok(())
     }
@@ -946,8 +960,42 @@ mod tests {
         let OutboundTick::Terminator(term) = pipeline.tick()? else {
             panic!("expected Terminator on speech end");
         };
-        assert_eq!(term.frame_samples, 2880);
+        assert_eq!(decoded_samples(&term)?, 2880, "padded to a full packet");
         assert!(matches!(pipeline.tick()?, OutboundTick::Silence));
+        assert!(pipeline.finish()?.is_none(), "already ended by the gate");
+        Ok(())
+    }
+
+    /// Length of the audio a receiver gets out of `packet`.
+    #[cfg(feature = "opus-codec")]
+    fn decoded_samples(packet: &EncodedPacket) -> Result<usize> {
+        use crate::audio::decoder::OpusDecoder;
+        let frame = OpusDecoder::new(AudioFormat::MONO_48KHZ_F32)?.decode(packet)?;
+        Ok(frame.as_f32_samples().len())
+    }
+
+    #[cfg(feature = "opus-codec")]
+    #[test]
+    fn finish_sends_the_rest_of_the_speech_exactly_once() -> Result<()> {
+        use crate::audio::encoder::{OpusEncoder, OpusEncoderConfig};
+
+        let fmt = AudioFormat::MONO_48KHZ_F32;
+        let enc_cfg = OpusEncoderConfig { frame_size: 2880, ..OpusEncoderConfig::default() };
+        let mut pipeline = OutboundPipelineBuilder::new()
+            .capture(Box::new(ToneCapture::new(fmt, 480, 0.3)))
+            .encoder(Box::new(OpusEncoder::new(enc_cfg, fmt)?))
+            .build()?;
+        pipeline.start()?;
+        assert!(pipeline.finish()?.is_none(), "nothing was said yet");
+
+        // 8 frames of 10 ms: one full 60 ms packet and 20 ms that would be lost.
+        for _ in 0..8 {
+            let _ = pipeline.tick()?;
+        }
+        let last = pipeline.finish()?.expect("terminator with the buffered speech");
+        assert_eq!(last.sequence, 6);
+        assert_eq!(decoded_samples(&last)?, 2880);
+        assert!(pipeline.finish()?.is_none());
         Ok(())
     }
 }
