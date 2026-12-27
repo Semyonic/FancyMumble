@@ -1875,7 +1875,8 @@ mod tests {
     /// The parts of the event loop that own the UDP path.
     struct Client {
         udp_config: UdpConfig,
-        server_addr: std::net::SocketAddr,
+        /// `None` makes the client resolve `udp_config.server_host` instead.
+        server_addr: Option<std::net::SocketAddr>,
         state: ServerState,
         codec: Box<dyn FancyCodec>,
         udp_sender: Option<UdpSender>,
@@ -1894,10 +1895,15 @@ mod tests {
     impl Client {
         /// Connect and process the full `CryptSetup` the server sends at login.
         async fn login(server_addr: std::net::SocketAddr) -> Self {
+            let udp_config = UdpConfig { server_port: server_addr.port(), ..Default::default() };
+            Self::login_with(udp_config, Some(server_addr)).await
+        }
+
+        async fn login_with(udp_config: UdpConfig, server_addr: Option<std::net::SocketAddr>) -> Self {
             let (outbound_tx, outbound_rx) = mpsc::channel(64);
             let (wq_sender, wq_receiver, _audio) = work_queue::create();
             let mut client = Self {
-                udp_config: UdpConfig { server_port: server_addr.port(), ..Default::default() },
+                udp_config,
                 server_addr,
                 state: ServerState::new(),
                 codec: Box::new(fancy_codec::LegacyCodec),
@@ -1936,7 +1942,7 @@ mod tests {
                 stored_crypto: &mut self.stored_crypto,
                 decrypt_stats,
                 udp_config: &self.udp_config,
-                tcp_peer_addr: Some(self.server_addr),
+                tcp_peer_addr: self.server_addr,
                 wq_sender: &self.wq_sender,
                 force_tcp: self.force_tcp,
                 transport_stats: &self.stats,
@@ -1962,7 +1968,7 @@ mod tests {
                 self.force_tcp,
                 &mut self.stored_crypto,
                 &self.udp_config,
-                Some(self.server_addr),
+                self.server_addr,
                 &self.wq_sender,
                 &self.outbound_tx,
                 &mut self.udp_sender,
@@ -1983,7 +1989,7 @@ mod tests {
                 force,
                 &mut self.stored_crypto,
                 &self.udp_config,
-                Some(self.server_addr),
+                self.server_addr,
                 &self.wq_sender,
                 &mut self.udp_sender,
                 &mut self.udp_reader_task,
@@ -2090,14 +2096,14 @@ mod tests {
     async fn udp_starts_later_when_the_socket_cannot_be_opened_at_login() {
         let mut server = FakeServer::bind("127.0.0.1:0".parse().unwrap()).await;
         let reachable = server.socket.local_addr().unwrap();
-        // Every OS refuses to connect a socket to the broadcast address unless
-        // broadcasting was enabled on it, so opening the path fails.
-        let mut client = Client::login("255.255.255.255:9".parse().unwrap()).await;
+        // The ".invalid" domain never resolves (RFC 6761), so opening the path fails.
+        let unresolvable = UdpConfig { server_host: "mumble.invalid".into(), server_port: 9 };
+        let mut client = Client::login_with(unresolvable, None).await;
         assert!(client.udp_sender.is_none());
         client.tick().await;
         assert!(client.in_fallback(), "the user must see that audio runs over TCP");
 
-        client.server_addr = reachable;
+        client.server_addr = Some(reachable);
         client.udp_config.server_port = reachable.port();
         client.tick().await;
         assert!(server.echo_ping().await);
