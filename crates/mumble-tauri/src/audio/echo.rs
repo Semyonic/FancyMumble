@@ -22,8 +22,10 @@ const RATE: u32 = 48_000;
 const FRAME: usize = 480;
 /// Played audio that waits longer than this is of no use any more, 250 ms.
 const MAX_WAITING: usize = 12_000;
-/// How long to watch before concluding that more waits than necessary, 2 s.
-const DRIFT_FRAMES: u32 = 200;
+/// How long to watch before concluding that more waits than necessary, 10 s.
+/// Without a reserve every late output callback shifts the reference, and AEC3
+/// has to start over.
+const DRIFT_FRAMES: u32 = 1_000;
 
 pub(crate) struct EchoCanceller {
     /// Open microphones that want to know what is played.
@@ -293,13 +295,11 @@ mod tests {
 
     #[test]
     fn a_microphone_that_opens_slowly_or_loses_audio_is_followed() {
-        let played = babble(12 * 48_000, 1);
-        let microphone = echo_of(&played);
-        let opens_late = |n: usize| n < 30;
-        let hiccup = |n: usize| (300..312).contains(&n);
-        for (what, lost) in [("opened late", &opens_late as &dyn Fn(usize) -> bool), ("hiccup", &hiccup)] {
-            let out = clean_with_losses(&Arc::default(), &played, &microphone, 1_114, lost);
-            let late = 8 * 48_000..;
+        for (what, seconds, lost) in [("opened late", 8, 0..30), ("hiccup", 25, 300..312)] {
+            let played = babble((seconds + 4) * 48_000, 1);
+            let microphone = echo_of(&played);
+            let out = clean_with_losses(&Arc::default(), &played, &microphone, 1_114, |n| lost.contains(&n));
+            let late = seconds * 48_000..;
             let removed = level(&microphone[late.clone()]) - level(&out[late]);
             assert!(removed > 25.0, "{what}: only {removed:.0} dB");
         }

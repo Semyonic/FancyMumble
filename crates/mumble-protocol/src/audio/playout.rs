@@ -96,6 +96,11 @@ impl Playout {
             self.window = 0;
             return Adjust::Pad(MARGIN);
         }
+        if queued == 0 && self.reserve > 0 {
+            // Nothing left, just not for long: a sound card that takes much at
+            // once probably got too little.  Once per window is enough.
+            self.cushion = (self.cushion + MARGIN).min(MAX_CUSHION);
+        }
         self.reserve = self.reserve.min(queued);
         self.window += samples;
         self.since_cut += samples;
@@ -264,6 +269,14 @@ mod tests {
             let heard = simulate(120, 960, 150, |i| noise(i) * jitter);
             assert!(heard.gaps_ms <= 60, "jitter {jitter}: {heard:?}");
             assert!(heard.delay_ms as f64 <= jitter + 60.0, "jitter {jitter}: {heard:?}");
+        }
+    }
+
+    #[test]
+    fn a_sound_card_that_takes_a_lot_at_once_is_learned() {
+        for burst in [2_208, 3_072] {
+            let heard = simulate(600, burst, 150, |i| noise(i) * 20.0);
+            assert!(heard.gaps_ms <= 100, "burst {burst}: {heard:?}");
         }
     }
 
