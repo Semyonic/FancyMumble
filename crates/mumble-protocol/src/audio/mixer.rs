@@ -158,20 +158,35 @@ impl AudioMixer {
             }
         };
         let was_idle = speaker.last_activity.elapsed() > std::time::Duration::from_millis(500);
-        if was_idle && speaker.last_seq.is_some() {
+        if was_idle {
             speaker.expected_next_seq = None;
+            speaker.last_seq = None;
+        }
+        // Overtaken by a later packet: the gap it left was concealed, so
+        // playing it now would repeat that moment out of order.
+        if speaker.last_seq.is_some_and(|last| packet.sequence < last) {
+            return Ok(());
         }
         speaker.last_activity = Instant::now();
 
-        // Conservative gap handling: only insert silence padding when
-        // we can be CERTAIN packets were lost.  We compute the expected
-        // next seq from the previous packet's decoded sample count
-        // (in 10 ms units, the protocol's sequence unit).  Anything
-        // beyond a generous tolerance is treated as real loss; small
-        // discrepancies (jitter, frames-per-packet variation) are
-        // ignored - libopus's internal state handles those gracefully
-        // on the next decode.
-        let silence_units = detect_certain_gap(speaker.expected_next_seq, packet.sequence);
+        // The expected sequence comes from the previous packet's decoded
+        // length in 10 ms units, so a later one means audio was lost.
+        // Without filling the gap the timeline collapses and playback
+        // underruns by the length of every lost packet.
+        let missing = missing_units(speaker.expected_next_seq, packet.sequence);
+        let concealed = missing.min(MAX_CONCEALED_UNITS);
+        let silence_units = missing - concealed;
+        // A nearly full buffer has no gap to fill; concealing there would
+        // push out real audio that has not been played yet.
+        let fits = queued_samples(&self.buffers, session)
+            + (concealed * SAMPLES_PER_SEQ_UNIT) as usize * self.format.channels as usize
+            <= MAX_SPEAKER_BUFFER_SAMPLES;
+        if concealed > 0 && fits {
+            match conceal(speaker.decoder.as_mut(), packet, concealed, silence_units > 0) {
+                Ok(frames) => frames.iter().for_each(|f| push_samples(&self.buffers, session, f)),
+                Err(e) => tracing::debug!("loss concealment failed for session {session}: {e}"),
+            }
+        }
 
         if silence_units > 0 {
             insert_silence(&self.buffers, session, silence_units, self.format);
@@ -249,23 +264,6 @@ impl AudioMixer {
         Ok(())
     }
 
-    /// Generate a PLC (packet-loss concealment) frame for `session`.
-    ///
-    /// Currently unused by [`feed`] - kept for the recording path and
-    /// future jitter-buffer integration.
-    #[allow(dead_code, reason = "kept for future jitter-buffer integration and external callers")]
-    fn feed_lost(&mut self, session: u32) -> Result<()> {
-        let speaker = self
-            .speakers
-            .get_mut(&session)
-            .ok_or_else(|| crate::error::Error::InvalidState("unknown speaker".into()))?;
-
-        let mut frame = speaker.decoder.decode_lost()?;
-        apply_boundary_crossfade(&mut frame, &mut speaker.prev_last_sample);
-        push_samples(&self.buffers, session, &frame);
-        Ok(())
-    }
-
     /// Reset the decoder for a speaker whose audio stream has ended
     /// (e.g. terminator received).  The sample buffer is kept so the
     /// playback callback can drain remaining audio.  A fresh decoder
@@ -331,32 +329,39 @@ impl AudioMixer {
     }
 }
 
-/// Push decoded F32 samples into the shared per-speaker buffer.
-/// Detect a *certain* loss gap between the expected next sequence and
-/// the incoming packet's sequence.
-///
-/// Returns the number of 10 ms units of silence to insert before the
-/// new packet.  The threshold is intentionally generous so that normal
-/// jitter, frames-per-packet variation, and packet reordering do NOT
-/// cause spurious gap fills (which were the source of the
-/// crackle/click artifacts heard on multi-frame-per-packet senders).
+/// Reconstruct `units * 10 ms` of audio that was lost before `next`.
+fn conceal(
+    decoder: &mut dyn AudioDecoder,
+    next: &EncodedPacket,
+    units: u64,
+    silence_follows: bool,
+) -> Result<Vec<crate::audio::sample::AudioFrame>> {
+    if silence_follows {
+        // `next` is further away, so its redundancy belongs to a later moment.
+        (0..units).map(|_| decoder.decode_lost()).collect()
+    } else {
+        Ok(vec![decoder.decode_missing(next, (units * SAMPLES_PER_SEQ_UNIT) as usize)?])
+    }
+}
+
+fn queued_samples(buffers: &SpeakerBuffers, session: u32) -> usize {
+    buffers.lock().ok().and_then(|bufs| bufs.get(&session).map(VecDeque::len)).unwrap_or(0)
+}
+
+/// Number of 10 ms units lost between the expected and the incoming packet.
 ///
 /// Capped at [`MAX_SILENCE_FILL_UNITS`] (matches the per-speaker
 /// buffer capacity) so that an inserted gap never displaces real
 /// decoded audio that has not been played yet.
-fn detect_certain_gap(expected: Option<u64>, incoming: u64) -> u64 {
-    /// Tolerance in 10 ms units.  Up to this many missing units are
-    /// silently absorbed; beyond it we treat the gap as real loss.
-    const GAP_TOLERANCE: u64 = 8;
-
-    let Some(expected) = expected else { return 0 };
-    if incoming <= expected + GAP_TOLERANCE {
-        return 0;
-    }
-    (incoming - expected).min(MAX_SILENCE_FILL_UNITS)
+fn missing_units(expected: Option<u64>, incoming: u64) -> u64 {
+    expected.map_or(0, |expected| incoming.saturating_sub(expected).min(MAX_SILENCE_FILL_UNITS))
 }
 
-/// Maximum silence-padding insertion in 10 ms units.  Matches the
+/// Longest gap (120 ms, two of the largest packets) that is reconstructed
+/// from the surrounding audio.  Opus fades longer gaps to silence anyway.
+const MAX_CONCEALED_UNITS: u64 = 12;
+
+/// Maximum gap fill in 10 ms units.  Matches the
 /// per-speaker buffer cap so that a gap fill cannot displace real
 /// already-decoded audio waiting to be played.
 const MAX_SILENCE_FILL_UNITS: u64 =
@@ -722,8 +727,7 @@ mod tests {
         let after_second = bufs.lock().unwrap()[&1].len();
         let contiguous_added = after_second - after_first;
 
-        // Packet 3: large gap (seq = 20, expected = 4) - 16 units of loss
-        // well above the 8-unit tolerance.
+        // Packet 3: large gap (seq = 20, expected = 4) - 16 units of loss.
         let pkt3 = EncodedPacket {
             data: pkt1.data.clone(),
             sequence: 20,
@@ -857,7 +861,7 @@ mod tests {
         mixer.feed(13, &template).unwrap();
         assert!(mixer.speakers.get(&13).unwrap().prev_last_sample.is_none());
 
-        // Large gap: seq jumps by 50 protocol units (above tolerance).
+        // Large gap: seq jumps by 50 protocol units, more than is concealed.
         let pkt2 = EncodedPacket {
             data: template.data.clone(),
             sequence: 50,
@@ -1138,7 +1142,7 @@ mod tests {
         // MAX_SPEAKER_BUFFER_SAMPLES (19_200), causing the cap-eviction
         // to discard 28_800 samples of REAL decoded audio that had not
         // yet been played.  This was audible as a 100 - 400 ms dropout
-        // every time `detect_certain_gap` fired and was the root cause
+        // every time a gap was detected and was the root cause
         // of sustained underruns + repeated re-prime cycles in the
         // rodio mixer source under network jitter.
         let bufs = make_buffers();
@@ -1215,11 +1219,11 @@ mod tests {
     }
 
     #[test]
-    fn detect_certain_gap_capped_at_buffer_capacity() {
+    fn missing_units_capped_at_buffer_capacity() {
         // The maximum gap fill must not exceed the buffer capacity in
         // 10 ms units, so that a single gap fill can never displace
         // real already-decoded audio.
-        let huge_jump = detect_certain_gap(Some(0), 100_000);
+        let huge_jump = missing_units(Some(0), 100_000);
         assert!(
             huge_jump <= MAX_SILENCE_FILL_UNITS,
             "gap fill {huge_jump} exceeds buffer capacity {MAX_SILENCE_FILL_UNITS} units",
@@ -1323,5 +1327,58 @@ mod tests {
         assert_eq!(hint.load(Ordering::Relaxed), 2880);
         mixer.reset();
         assert_eq!(hint.load(Ordering::Relaxed), 960);
+    }
+
+    /// `count` consecutive packets of a steady tone from a compliant sender.
+    fn tone_packets(packet_samples: usize, count: usize) -> Vec<EncodedPacket> {
+        use crate::audio::encoder::{AudioEncoder, OpusEncoder, OpusEncoderConfig};
+        let format = AudioFormat::MONO_48KHZ_F32;
+        let config = OpusEncoderConfig { frame_size: packet_samples, ..Default::default() };
+        let mut encoder = OpusEncoder::new(config, format).unwrap();
+        (0..count)
+            .map(|n| {
+                let data = (0..packet_samples)
+                    .flat_map(|i| {
+                        let t = (n * packet_samples + i) as f32 / 48_000.0;
+                        (0.4 * (t * 220.0 * std::f32::consts::TAU).sin()).to_ne_bytes()
+                    })
+                    .collect();
+                let frame = crate::audio::sample::AudioFrame { data, format, sequence: n as u64, is_silent: false };
+                encoder.encode(&frame).unwrap()
+            })
+            .collect()
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn a_lost_packet_is_concealed_at_every_packet_duration() {
+        for packet_samples in [480, 960, 1920, 2880] {
+            let packets = tone_packets(packet_samples, 5);
+            let bufs = make_buffers();
+            let mut mixer = AudioMixer::new(bufs.clone(), AudioFormat::MONO_48KHZ_F32);
+            for (n, packet) in packets.iter().enumerate() {
+                if n != 3 {
+                    mixer.feed(1, packet).unwrap();
+                }
+            }
+            let audio: Vec<f32> = bufs.lock().unwrap()[&1].iter().copied().collect();
+            assert_eq!(audio.len(), 5 * packet_samples, "timeline must not shrink ({packet_samples})");
+            let concealed = &audio[3 * packet_samples..3 * packet_samples + 480];
+            assert!(rms(concealed) > 0.1, "a loss must not sound like a dropout ({packet_samples})");
+        }
+    }
+
+    #[test]
+    fn a_packet_that_arrives_after_its_successor_is_dropped() {
+        let packets = tone_packets(960, 5);
+        let bufs = make_buffers();
+        let mut mixer = AudioMixer::new(bufs.clone(), AudioFormat::MONO_48KHZ_F32);
+        for n in [0, 1, 3, 2, 4] {
+            mixer.feed(1, &packets[n]).unwrap();
+        }
+        assert_eq!(bufs.lock().unwrap()[&1].len(), 5 * 960, "its place was already concealed");
     }
 }

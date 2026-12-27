@@ -34,6 +34,15 @@ pub trait AudioDecoder: Send + 'static {
         })
     }
 
+    /// Reconstruct `samples` (per channel, at most 120 ms) that were lost
+    /// right before `next`.  Must be called before `next` is decoded.
+    /// The default implementation returns silence.
+    fn decode_missing(&mut self, _next: &EncodedPacket, samples: usize) -> Result<AudioFrame> {
+        let format = self.output_format();
+        let bytes = samples * format.channels as usize * format.sample_format.byte_width();
+        Ok(AudioFrame { data: vec![0u8; bytes], format, sequence: 0, is_silent: false })
+    }
+
     /// Reset decoder state (e.g. on stream restart).
     fn reset(&mut self);
 }
@@ -163,6 +172,24 @@ impl AudioDecoder for OpusDecoder {
         let total_samples = decoded_samples * self.format.channels as usize;
         let pcm = &self.out_buf[..total_samples];
 
+        Ok(AudioFrame {
+            data: f32_slice_to_ne_bytes(pcm),
+            format: self.format,
+            sequence: 0,
+            is_silent: false,
+        })
+    }
+
+    fn decode_missing(&mut self, next: &EncodedPacket, samples: usize) -> Result<AudioFrame> {
+        // With FEC requested, libopus restores the end of the gap from the
+        // redundancy in `next` when the sender included any and fills
+        // everything else with packet-loss concealment.
+        let needed = (samples * self.format.channels as usize).min(self.out_buf.len());
+        let decoded_samples = self
+            .inner
+            .decode_float(&next.data, &mut self.out_buf[..needed], true)
+            .map_err(|e| Error::OpusCodec(e.to_string()))?;
+        let pcm = &self.out_buf[..decoded_samples * self.format.channels as usize];
         Ok(AudioFrame {
             data: f32_slice_to_ne_bytes(pcm),
             format: self.format,
