@@ -5,7 +5,7 @@
 //! so that real hardware can be driven by the mixer infrastructure.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -93,7 +93,7 @@ impl CpalCapture {
 fn push_cpal_mono_samples(
     buffer: &Arc<Mutex<VecDeque<f32>>>,
     mono_samples: impl Iterator<Item = f32>,
-    resampler: &mut super::MonoResampler,
+    resampler: &mut super::Resampler,
     overflow_warned: &Arc<AtomicBool>,
 ) {
     let Ok(mut buf) = buffer.lock() else { return };
@@ -114,7 +114,7 @@ fn handle_cpal_input_f32(
     buffer: &Arc<Mutex<VecDeque<f32>>>,
     data: &[f32],
     hw_channels: u16,
-    resampler: &mut super::MonoResampler,
+    resampler: &mut super::Resampler,
     overflow_warned: &Arc<AtomicBool>,
 ) {
     let ch = usize::from(hw_channels.max(1));
@@ -133,7 +133,7 @@ fn handle_cpal_input_i16(
     buffer: &Arc<Mutex<VecDeque<f32>>>,
     data: &[i16],
     hw_channels: u16,
-    resampler: &mut super::MonoResampler,
+    resampler: &mut super::Resampler,
     overflow_warned: &Arc<AtomicBool>,
 ) {
     let ch = usize::from(hw_channels.max(1));
@@ -148,7 +148,7 @@ fn handle_cpal_input_u16(
     buffer: &Arc<Mutex<VecDeque<f32>>>,
     data: &[u16],
     hw_channels: u16,
-    resampler: &mut super::MonoResampler,
+    resampler: &mut super::Resampler,
     overflow_warned: &Arc<AtomicBool>,
 ) {
     let ch = usize::from(hw_channels.max(1));
@@ -246,7 +246,7 @@ impl AudioCapture for CpalCapture {
 
         let stream = match self.hw_sample_format {
             cpal::SampleFormat::I16 => {
-                let mut resampler = super::MonoResampler::new(hw_sample_rate, 48_000);
+                let mut resampler = super::Resampler::new(hw_sample_rate, 48_000);
                 self.device.build_input_stream(
                     &stream_config,
                     move |data: &[i16], _: &cpal::InputCallbackInfo| {
@@ -257,7 +257,7 @@ impl AudioCapture for CpalCapture {
                 )
             }
             cpal::SampleFormat::U16 => {
-                let mut resampler = super::MonoResampler::new(hw_sample_rate, 48_000);
+                let mut resampler = super::Resampler::new(hw_sample_rate, 48_000);
                 self.device.build_input_stream(
                     &stream_config,
                     move |data: &[u16], _: &cpal::InputCallbackInfo| {
@@ -268,7 +268,7 @@ impl AudioCapture for CpalCapture {
                 )
             }
             _ => {
-                let mut resampler = super::MonoResampler::new(hw_sample_rate, 48_000);
+                let mut resampler = super::Resampler::new(hw_sample_rate, 48_000);
                 self.device.build_input_stream(
                     &stream_config,
                     move |data: &[f32], _: &cpal::InputCallbackInfo| {
@@ -395,7 +395,6 @@ pub struct CpalMixingPlayback {
     stream_error: Arc<Mutex<Option<String>>>,
     callback_ticks: Arc<AtomicU64>,
     opened_output: super::OpenedOutput,
-    observed_packet_samples: Arc<AtomicUsize>,
 }
 
 /// Mutable per-callback underrun tracking state for `CpalMixingPlayback`.
@@ -406,38 +405,15 @@ struct PlaybackState {
     underrun_samples: usize,
 }
 
-/// Try to drain speaker buffers into `mixed_buf`. Returns
-/// `Some((had_data, valid_count, buf_depth))` on success, or `None`
-/// when the caller should fill zeros and return early (not yet primed
-/// or lock failure).
-fn try_drain_speakers_checked(
+/// Drain speaker buffers into `mixed_buf`.  Returns `None` on lock failure,
+/// otherwise the result of [`batch_drain_speakers`].
+fn drain_speakers(
     buffers: &mumble_protocol::audio::mixer::SpeakerBuffers,
     speaker_volumes: &mumble_protocol::audio::mixer::SpeakerVolumes,
-    primed_cb: &AtomicBool,
-    prime_wait_samples: &mut usize,
-    observed_packet_samples: &AtomicUsize,
     mixed_buf: &mut Vec<f32>,
     mono_needed: usize,
 ) -> Option<(bool, usize, usize)> {
     let Ok(mut bufs) = buffers.lock() else { return None };
-    if !primed_cb.load(Ordering::Relaxed) {
-        let max_available = bufs.values().map(VecDeque::len).max().unwrap_or(0);
-        if max_available == 0 {
-            *prime_wait_samples = 0;
-            return None;
-        }
-        let (pre_buffer, max_prime_wait) = super::adaptive_prebuffer_targets(
-            observed_packet_samples.load(Ordering::Relaxed),
-        );
-        if max_available < pre_buffer {
-            *prime_wait_samples += mono_needed;
-            if *prime_wait_samples < max_prime_wait {
-                return None;
-            }
-        }
-        primed_cb.store(true, Ordering::Relaxed);
-        *prime_wait_samples = 0;
-    }
     // try_lock avoids blocking the real-time audio thread on a second
     // mutex; on contention we fall back to default volumes (1.0).
     // Borrow the guard instead of cloning the HashMap - this runs on
@@ -467,30 +443,6 @@ fn apply_underrun_ramp(sample: f32, state: &mut PlaybackState) -> f32 {
         // Simple linear crossfade from last held value to new audio.
         state.last_sample * (1.0 - t) + sample * t
     }
-}
-
-/// Linearly interpolate one sample from `mixed_buf` at the fractional
-/// position given by `out_index * src_ratio`. Returns `None` if the
-/// computed source index falls outside `valid_count`.
-fn resample_linear(
-    mixed_buf: &[f32],
-    valid_count: usize,
-    drained: bool,
-    out_index: usize,
-    src_ratio: f64,
-) -> Option<f32> {
-    if !drained {
-        return None;
-    }
-    let src_pos = out_index as f64 * src_ratio;
-    let idx = src_pos as usize;
-    if idx >= valid_count {
-        return None;
-    }
-    let frac = (src_pos - idx as f64) as f32;
-    let s0 = mixed_buf[idx];
-    let s1 = if idx + 1 < valid_count { mixed_buf[idx + 1] } else { s0 };
-    Some(s0 + (s1 - s0) * frac)
 }
 
 /// Compute one output mono sample (soft-clipped, with underrun ramp/decay).
@@ -539,7 +491,6 @@ impl CpalMixingPlayback {
             stream_error: Arc::new(Mutex::new(None)),
             callback_ticks: Arc::new(AtomicU64::new(0)),
             opened_output,
-            observed_packet_samples: Arc::new(AtomicUsize::new(960)),
         })
     }
 }
@@ -555,14 +506,14 @@ struct CallbackDiag {
 }
 
 impl CallbackDiag {
-    fn log_if_due(&self, src_needed: usize, valid_count: usize, out_frames: usize, src_ratio: f64) {
+    fn log_if_due(&self, src_needed: usize, valid_count: usize, out_frames: usize) {
         if self.callbacks.is_multiple_of(500) {
             warn!(
                 "audio diag: cb={}, none={}, underrun={}, partial={}, \
-                 src_needed={}, valid={}, out_frames={}, ratio={:.4}, \
+                 src_needed={}, valid={}, out_frames={}, \
                  peak={:.4}, buf={}",
                 self.callbacks, self.none, self.underrun, self.partial,
-                src_needed, valid_count, out_frames, src_ratio,
+                src_needed, valid_count, out_frames,
                 self.peak, self.buf_depth,
             );
         }
@@ -573,64 +524,43 @@ struct OutputCallbackCtx {
     buffers: mumble_protocol::audio::mixer::SpeakerBuffers,
     volume: Arc<AtomicU32>,
     speaker_volumes: mumble_protocol::audio::mixer::SpeakerVolumes,
-    primed: Arc<AtomicBool>,
-    prime_wait_samples: usize,
-    observed_packet_samples: Arc<AtomicUsize>,
     callback_ticks: Arc<AtomicU64>,
-    src_ratio: f64,
+    /// From 48 kHz to the rate of the device.
+    resampler: super::Resampler,
+    ready: VecDeque<f32>,
     diag: CallbackDiag,
     pb_state: PlaybackState,
     mixed_buf: Vec<f32>,
-    /// Samples requested since the speaker buffers ran dry.
-    empty_samples: usize,
 }
 
 impl OutputCallbackCtx {
     fn render_frames(&mut self, out_frames: usize, mut write_frame: impl FnMut(usize, f32)) {
         let _ = self.callback_ticks.fetch_add(1, Ordering::Relaxed);
         let vol = f32::from_bits(self.volume.load(Ordering::Relaxed));
-        let src_needed = ((out_frames as f64 * self.src_ratio).ceil() as usize).max(1);
+        let src_needed = self.resampler.inputs_for(out_frames.saturating_sub(self.ready.len()));
         self.diag.callbacks += 1;
 
-        let drain_result = try_drain_speakers_checked(
-            &self.buffers,
-            &self.speaker_volumes,
-            &self.primed,
-            &mut self.prime_wait_samples,
-            &self.observed_packet_samples,
-            &mut self.mixed_buf,
-            src_needed,
-        );
-        let Some((drained, valid_count, buf_depth)) = drain_result else {
-            self.diag.none += 1;
-            for i in 0..out_frames {
-                write_frame(i, next_output_sample(None, &mut self.pb_state, vol));
-            }
-            return;
-        };
-        self.diag.buf_depth = buf_depth;
-
-        if !drained || valid_count == 0 {
-            self.diag.underrun += 1;
-            self.empty_samples += src_needed;
-            let packet_samples = self.observed_packet_samples.load(Ordering::Relaxed);
-            if self.empty_samples >= super::reprime_after_samples(packet_samples) {
-                self.primed.store(false, Ordering::Relaxed);
-            }
-        } else {
-            self.empty_samples = 0;
-            if valid_count < src_needed {
-                self.diag.partial += 1;
-            }
+        let drained = drain_speakers(&self.buffers, &self.speaker_volumes, &mut self.mixed_buf, src_needed);
+        let valid_count = drained.map_or(0, |(_, valid_count, buf_depth)| {
+            self.diag.buf_depth = buf_depth;
+            valid_count
+        });
+        match valid_count {
+            _ if drained.is_none() => self.diag.none += 1,
+            0 => self.diag.underrun += 1,
+            n if n < src_needed => self.diag.partial += 1,
+            _ => {}
         }
-        self.diag.log_if_due(src_needed, valid_count, out_frames, self.src_ratio);
+        self.diag.log_if_due(src_needed, valid_count, out_frames);
 
+        for i in 0..src_needed {
+            let mixed = (i < valid_count).then(|| self.mixed_buf[i]);
+            self.diag.peak = self.diag.peak.max(mixed.unwrap_or(0.0).abs());
+            let sample = next_output_sample(mixed, &mut self.pb_state, vol);
+            self.resampler.push(sample, &mut |s| self.ready.push_back(s));
+        }
         for i in 0..out_frames {
-            let sample_opt = resample_linear(&self.mixed_buf, valid_count, drained, i, self.src_ratio);
-            if let Some(s) = &sample_opt {
-                self.diag.peak = self.diag.peak.max(s.abs());
-            }
-            write_frame(i, next_output_sample(sample_opt, &mut self.pb_state, vol));
+            write_frame(i, self.ready.pop_front().unwrap_or(0.0));
         }
     }
 }
@@ -665,15 +595,12 @@ impl super::MixingPlayback for CpalMixingPlayback {
             buffers: self.buffers.clone(),
             volume: self.volume.clone(),
             speaker_volumes: self.speaker_volumes.clone(),
-            primed: Arc::new(AtomicBool::new(false)),
-            prime_wait_samples: 0,
-            observed_packet_samples: self.observed_packet_samples.clone(),
             callback_ticks: self.callback_ticks.clone(),
-            src_ratio: 48_000.0 / device_rate as f64,
+            resampler: super::Resampler::new(48_000, device_rate),
+            ready: VecDeque::new(),
             diag: CallbackDiag { callbacks: 0, underrun: 0, partial: 0, none: 0, peak: 0.0, buf_depth: 0 },
             pb_state: PlaybackState { last_sample: 0.0, in_underrun: false, ramp_pos: 0, underrun_samples: 0 },
             mixed_buf: Vec::new(),
-            empty_samples: 0,
         };
         let err_slot = self.stream_error.clone();
         let err_cb = move |err: cpal::StreamError| {
@@ -759,10 +686,6 @@ impl super::MixingPlayback for CpalMixingPlayback {
 
     fn opened_output(&self) -> Option<super::OpenedOutput> {
         Some(self.opened_output.clone())
-    }
-
-    fn set_observed_packet_samples(&mut self, packet_samples: Arc<AtomicUsize>) {
-        self.observed_packet_samples = packet_samples;
     }
 }
 
@@ -903,202 +826,33 @@ mod tests {
         }
     }
 
-    fn make_speaker_buffers(
-        data: HashMap<u32, VecDeque<f32>>,
-    ) -> mumble_protocol::audio::mixer::SpeakerBuffers {
-        Arc::new(Mutex::new(data))
-    }
-
-    fn make_speaker_volumes(
-        data: HashMap<u32, f32>,
-    ) -> mumble_protocol::audio::mixer::SpeakerVolumes {
-        Arc::new(Mutex::new(data))
-    }
-
     #[test]
-    fn try_drain_returns_none_before_primed() {
-        let bufs = make_speaker_buffers(HashMap::from([(1, VecDeque::from(vec![1.0; 100]))]));
-        let vols = make_speaker_volumes(HashMap::new());
-        let primed = AtomicBool::new(false);
-        let mut prime_wait = 0;
-        let pkt_samples = AtomicUsize::new(960);
-        let mut mixed = Vec::new();
-
-        // 100 samples is below prebuffer (1920) -> returns None
-        let result = try_drain_speakers_checked(
-            &bufs,
-            &vols,
-            &primed,
-            &mut prime_wait,
-            &pkt_samples,
-            &mut mixed,
-            100,
-        );
-        assert!(result.is_none());
-        assert!(!primed.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn try_drain_primes_when_buffer_sufficient() {
-        let bufs = make_speaker_buffers(HashMap::from([(1, VecDeque::from(vec![1.0; 5000]))]));
-        let vols = make_speaker_volumes(HashMap::new());
-        let primed = AtomicBool::new(false);
-        let mut prime_wait = 0;
-        let pkt_samples = AtomicUsize::new(960);
-        let mut mixed = Vec::new();
-
-        let result = try_drain_speakers_checked(
-            &bufs,
-            &vols,
-            &primed,
-            &mut prime_wait,
-            &pkt_samples,
-            &mut mixed,
-            480,
-        );
-        assert!(result.is_some());
-        assert!(primed.load(Ordering::Relaxed));
-        let (had_data, valid, _depth) = result.unwrap();
-        assert!(had_data);
-        assert_eq!(valid, 480);
-    }
-
-    #[test]
-    fn try_drain_stays_primed_when_empty() {
-        let bufs = make_speaker_buffers(HashMap::from([(1, VecDeque::from(vec![1.0; 5000]))]));
-        let vols = make_speaker_volumes(HashMap::new());
-        let primed = AtomicBool::new(false);
-        let mut prime_wait = 0;
-        let pkt_samples = AtomicUsize::new(960);
-        let mut mixed = Vec::new();
-
-        // Prime the buffer
-        let _ = try_drain_speakers_checked(
-            &bufs,
-            &vols,
-            &primed,
-            &mut prime_wait,
-            &pkt_samples,
-            &mut mixed,
-            480,
-        );
-        assert!(primed.load(Ordering::Relaxed));
-
-        // Drain all remaining data
-        {
-            let mut locked = bufs.lock().unwrap();
-            locked.get_mut(&1).unwrap().clear();
+    fn callbacks_of_any_size_join_without_a_seam_at_44_1_khz() {
+        let step = std::f32::consts::TAU * 1_000.0;
+        let tone: VecDeque<f32> = (0..48_000).map(|i| 0.5 * (step * i as f32 / 48_000.0).sin()).collect();
+        let buffers = Arc::new(Mutex::new(HashMap::from([(1, tone)])));
+        let mut ctx = OutputCallbackCtx {
+            buffers: Arc::clone(&buffers),
+            volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            speaker_volumes: Arc::new(Mutex::new(HashMap::new())),
+            callback_ticks: Arc::new(AtomicU64::new(0)),
+            resampler: super::super::Resampler::new(48_000, 44_100),
+            ready: VecDeque::new(),
+            diag: CallbackDiag { callbacks: 0, underrun: 0, partial: 0, none: 0, peak: 0.0, buf_depth: 0 },
+            pb_state: PlaybackState { last_sample: 0.0, in_underrun: false, ramp_pos: 0, underrun_samples: 0 },
+            mixed_buf: Vec::new(),
+        };
+        let mut played = Vec::new();
+        for frames in [512, 441, 1, 1024, 333].into_iter().cycle().take(50) {
+            ctx.render_frames(frames, |_, sample| played.push(sample));
         }
-
-        // Once primed, stays primed even when empty (returns zero-filled data)
-        let result = try_drain_speakers_checked(
-            &bufs,
-            &vols,
-            &primed,
-            &mut prime_wait,
-            &pkt_samples,
-            &mut mixed,
-            480,
-        );
-        assert!(result.is_some());
-        assert!(primed.load(Ordering::Relaxed));
-        let (had_data, _valid, _depth) = result.unwrap();
-        assert!(!had_data);
-    }
-
-    #[test]
-    fn try_drain_stays_primed_with_data() {
-        let bufs = make_speaker_buffers(HashMap::from([(1, VecDeque::from(vec![1.0; 10000]))]));
-        let vols = make_speaker_volumes(HashMap::new());
-        let primed = AtomicBool::new(false);
-        let mut prime_wait = 0;
-        let pkt_samples = AtomicUsize::new(960);
-        let mut mixed = Vec::new();
-
-        // Prime
-        let _ = try_drain_speakers_checked(
-            &bufs,
-            &vols,
-            &primed,
-            &mut prime_wait,
-            &pkt_samples,
-            &mut mixed,
-            480,
-        );
-        assert!(primed.load(Ordering::Relaxed));
-
-        // Drain again - still has data, should stay primed
-        let result = try_drain_speakers_checked(
-            &bufs,
-            &vols,
-            &primed,
-            &mut prime_wait,
-            &pkt_samples,
-            &mut mixed,
-            480,
-        );
-        assert!(result.is_some());
-        assert!(primed.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn try_drain_adaptive_60ms_prebuffer_and_short_utterance_timeout() {
-        let bufs = make_speaker_buffers(HashMap::from([(1, VecDeque::from(vec![0.7; 2880]))]));
-        let vols = make_speaker_volumes(HashMap::new());
-        let primed = AtomicBool::new(false);
-        let mut prime_wait = 0;
-        let pkt_samples = AtomicUsize::new(2880);
-        let mut mixed = Vec::new();
-
-        // 2880 < 3840 (60 ms pre-buffer): waits until prime_wait reaches 4800 ms-equiv.
-        for _ in 0..9 {
-            let res = try_drain_speakers_checked(
-                &bufs,
-                &vols,
-                &primed,
-                &mut prime_wait,
-                &pkt_samples,
-                &mut mixed,
-                480,
-            );
-            assert!(res.is_none());
-            assert!(!primed.load(Ordering::Relaxed));
+        // A sine wave satisfies this everywhere; a jump in time breaks it.
+        let k = 2.0 * (step / 44_100.0).cos();
+        for (i, w) in played.windows(3).enumerate().skip(500) {
+            assert!((w[0] + w[2] - k * w[1]).abs() < 1e-3, "seam at {i}");
         }
-        let flushed = try_drain_speakers_checked(
-            &bufs,
-            &vols,
-            &primed,
-            &mut prime_wait,
-            &pkt_samples,
-            &mut mixed,
-            480,
-        );
-        assert!(flushed.is_some());
-        assert!(primed.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn resample_linear_returns_none_when_not_drained() {
-        let buf = vec![1.0_f32; 10];
-        assert!(resample_linear(&buf, 10, false, 0, 1.0).is_none());
-    }
-
-    #[test]
-    fn resample_linear_identity_at_ratio_one() {
-        let buf = vec![0.0, 0.25, 0.5, 0.75, 1.0];
-        for i in 0..5 {
-            let s = resample_linear(&buf, 5, true, i, 1.0).unwrap();
-            assert!((s - buf[i]).abs() < 1e-6, "index {i}: expected {}, got {s}", buf[i]);
-        }
-    }
-
-    #[test]
-    fn resample_linear_upsamples() {
-        // 2 source samples, ratio 0.5 (device at 2x source rate)
-        let buf = vec![0.0, 1.0];
-        let s0 = resample_linear(&buf, 2, true, 0, 0.5).unwrap();
-        let s1 = resample_linear(&buf, 2, true, 1, 0.5).unwrap();
-        assert!((s0 - 0.0).abs() < 1e-6);
-        assert!((s1 - 0.5).abs() < 1e-6);
+        let used = 48_000 - buffers.lock().unwrap()[&1].len();
+        let expected = played.len() * 48_000 / 44_100;
+        assert!(used.abs_diff(expected) <= 1, "used {used} for {expected}");
     }
 }

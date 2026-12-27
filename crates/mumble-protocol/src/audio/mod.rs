@@ -39,6 +39,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod filter;
 pub mod mixer;
+mod playout;
 pub mod pipeline;
 pub mod playback;
 pub mod sample;

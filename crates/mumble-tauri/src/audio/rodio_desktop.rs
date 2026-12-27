@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -203,7 +203,7 @@ fn capture_thread(
     running: Arc<AtomicBool>,
 ) {
     let mut chunk: Vec<f32> = Vec::with_capacity(CAPTURE_CHUNK);
-    let mut resampler = super::MonoResampler::new(sample_rate, 48_000);
+    let mut resampler = super::Resampler::new(sample_rate, 48_000);
     let mut dropped_warned = false;
     let mut last_sample_at = Instant::now();
     let mut idle_timeout = MIC_START_TIMEOUT;
@@ -261,9 +261,6 @@ fn capture_thread(
 
 /// Number of mono samples to mix per refill (20 ms at 48 kHz).
 const MIX_CHUNK_SIZE: usize = 960;
-/// Minimum buffered samples before playback begins (~40 ms fallback).
-#[cfg(test)]
-const PRE_BUFFER_SAMPLES: usize = 1920;
 /// Refill back-off (in mono samples) when a refill returns no data.
 /// 5 ms keeps the speaker buffer mutex contention bounded (max
 /// ~200 lock attempts/s per source) while letting a transient jitter
@@ -283,12 +280,9 @@ struct MumbleMixerSource {
     mixed_chunk: Vec<f32>,
     chunk_pos: usize,
     chunk_valid: usize,
-    primed: bool,
-    prime_wait_samples: usize,
     consecutive_empty: u32,
     running: Arc<AtomicBool>,
     callback_ticks: Arc<AtomicU64>,
-    observed_packet_samples: Arc<AtomicUsize>,
     last_sample: f32,
     in_underrun: bool,
     ramp_pos: usize,
@@ -319,7 +313,6 @@ struct MixerDiag {
     peak: f32,
     max_buf_depth: usize,
     lock_failures: u64,
-    reprime_count: u64,
 }
 
 impl MumbleMixerSource {
@@ -329,8 +322,7 @@ impl MumbleMixerSource {
         volume: Arc<AtomicU32>,
         running: Arc<AtomicBool>,
         callback_ticks: Arc<AtomicU64>,
-        observed_packet_samples: Arc<AtomicUsize>,
-    ) -> Self {
+        ) -> Self {
         Self {
             buffers,
             speaker_volumes,
@@ -338,12 +330,9 @@ impl MumbleMixerSource {
             mixed_chunk: vec![0.0; MIX_CHUNK_SIZE],
             chunk_pos: 0,
             chunk_valid: 0,
-            primed: false,
-            prime_wait_samples: 0,
             consecutive_empty: 0,
             running,
             callback_ticks,
-            observed_packet_samples,
             last_sample: 0.0,
             in_underrun: false,
             ramp_pos: 0,
@@ -359,7 +348,6 @@ impl MumbleMixerSource {
                 peak: 0.0,
                 max_buf_depth: 0,
                 lock_failures: 0,
-                reprime_count: 0,
             },
         }
     }
@@ -372,31 +360,6 @@ impl MumbleMixerSource {
             self.underrun_cooldown = UNDERRUN_BACKOFF_SAMPLES;
             return;
         };
-
-        if !self.primed {
-            let max_available = bufs.values().map(VecDeque::len).max().unwrap_or(0);
-            if max_available == 0 {
-                self.prime_wait_samples = 0;
-                self.chunk_pos = 0;
-                self.chunk_valid = 0;
-                self.underrun_cooldown = UNDERRUN_BACKOFF_SAMPLES;
-                return;
-            }
-            let (pre_buffer, max_prime_wait) = super::adaptive_prebuffer_targets(
-                self.observed_packet_samples.load(Ordering::Relaxed),
-            );
-            if max_available < pre_buffer {
-                self.prime_wait_samples += UNDERRUN_BACKOFF_SAMPLES;
-                if self.prime_wait_samples < max_prime_wait {
-                    self.chunk_pos = 0;
-                    self.chunk_valid = 0;
-                    self.underrun_cooldown = UNDERRUN_BACKOFF_SAMPLES;
-                    return;
-                }
-            }
-            self.primed = true;
-            self.prime_wait_samples = 0;
-        }
 
         // try_lock avoids blocking the rodio output thread; on
         // contention we fall back to default volumes (1.0).  Borrow
@@ -416,12 +379,6 @@ impl MumbleMixerSource {
         if !drained || valid_count == 0 {
             self.consecutive_empty += 1;
             self.diag.underrun_refills += 1;
-            let empty_samples = self.consecutive_empty as usize * UNDERRUN_BACKOFF_SAMPLES;
-            let packet_samples = self.observed_packet_samples.load(Ordering::Relaxed);
-            if self.primed && empty_samples >= super::reprime_after_samples(packet_samples) {
-                self.primed = false;
-                self.diag.reprime_count += 1;
-            }
             self.chunk_pos = 0;
             self.chunk_valid = 0;
             self.underrun_cooldown = UNDERRUN_BACKOFF_SAMPLES;
@@ -460,7 +417,7 @@ impl Iterator for MumbleMixerSource {
         if self.diag.samples_pulled.is_multiple_of(48_000) {
             trace!(
                 "rodio mixer diag: pulled={}, refills={}, underrun={}, partial={}, \
-                 ramps={}, peak={:.4}, max_buf={}, lock_fail={}, reprimes={}, \
+                 ramps={}, peak={:.4}, max_buf={}, lock_fail={}, \
                  consec_empty={}, in_underrun={}",
                 self.diag.samples_pulled,
                 self.diag.refills,
@@ -470,7 +427,6 @@ impl Iterator for MumbleMixerSource {
                 self.diag.peak,
                 self.diag.max_buf_depth,
                 self.diag.lock_failures,
-                self.diag.reprime_count,
                 self.consecutive_empty,
                 self.in_underrun,
             );
@@ -570,6 +526,52 @@ impl Source for MumbleMixerSource {
     }
 }
 
+/// The mix at the sample rate of the device, so that rodio does not convert
+/// it with its much rougher linear interpolation.
+struct AtDeviceRate {
+    mix: MumbleMixerSource,
+    resampler: super::Resampler,
+    ready: VecDeque<f32>,
+    rate: NonZero<u32>,
+}
+
+impl AtDeviceRate {
+    fn new(mix: MumbleMixerSource, rate: NonZero<u32>) -> Self {
+        let resampler = super::Resampler::new(SAMPLE_RATE_48K.get(), rate.get());
+        Self { mix, resampler, ready: VecDeque::new(), rate }
+    }
+}
+
+impl Iterator for AtDeviceRate {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        while self.ready.is_empty() {
+            let sample = self.mix.next()?;
+            self.resampler.push(sample, &mut |s| self.ready.push_back(s));
+        }
+        self.ready.pop_front()
+    }
+}
+
+impl Source for AtDeviceRate {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> NonZero<u16> {
+        MONO_CHANNELS
+    }
+
+    fn sample_rate(&self) -> NonZero<u32> {
+        self.rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
 // -- Mixing Playback ------------------------------------------------
 
 /// Rodio-based mixing playback device.
@@ -589,7 +591,6 @@ pub struct RodioMixingPlayback {
     stream_error: Arc<Mutex<Option<String>>>,
     callback_ticks: Arc<AtomicU64>,
     opened_output: Option<super::OpenedOutput>,
-    observed_packet_samples: Arc<AtomicUsize>,
 }
 
 impl RodioMixingPlayback {
@@ -609,7 +610,6 @@ impl RodioMixingPlayback {
             stream_error: Arc::new(Mutex::new(None)),
             callback_ticks: Arc::new(AtomicU64::new(0)),
             opened_output: None,
-            observed_packet_samples: Arc::new(AtomicUsize::new(960)),
         })
     }
 }
@@ -623,8 +623,13 @@ impl super::MixingPlayback for RodioMixingPlayback {
 
         let (device, opened_output) = super::devices::output_to_open(self.device_name.as_deref())
             .ok_or_else(|| Error::InvalidState("No output device".into()))?;
-        let builder = rodio::stream::DeviceSinkBuilder::from_device(device)
+        let mut builder = rodio::stream::DeviceSinkBuilder::from_device(device)
             .map_err(|e| Error::InvalidState(format!("Open output device: {e}")))?;
+        if cfg!(target_os = "macos") {
+            // rodio asks for 2048, which adds 46 ms of delay.  CoreAudio's own
+            // default is 512.
+            builder = builder.with_buffer_size(cpal::BufferSize::Fixed(1024));
+        }
         let err_slot = self.stream_error.clone();
         let mut device_sink = builder
             .with_error_callback(move |err| {
@@ -652,6 +657,7 @@ impl super::MixingPlayback for RodioMixingPlayback {
             cfg.channel_count().get(),
         );
 
+        let cfg_rate = cfg.sample_rate();
         self.running.store(true, Ordering::Relaxed);
 
         let source = MumbleMixerSource::new(
@@ -660,9 +666,8 @@ impl super::MixingPlayback for RodioMixingPlayback {
             self.volume.clone(),
             self.running.clone(),
             self.callback_ticks.clone(),
-            self.observed_packet_samples.clone(),
         );
-        mixer.add(source);
+        mixer.add(AtDeviceRate::new(source, cfg_rate));
 
         self._device_sink = Some(device_sink);
         Ok(())
@@ -687,10 +692,6 @@ impl super::MixingPlayback for RodioMixingPlayback {
 
     fn opened_output(&self) -> Option<super::OpenedOutput> {
         self.opened_output.clone()
-    }
-
-    fn set_observed_packet_samples(&mut self, packet_samples: Arc<AtomicUsize>) {
-        self.observed_packet_samples = packet_samples;
     }
 }
 
@@ -733,97 +734,20 @@ mod tests {
         let volume = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
         let running = Arc::new(AtomicBool::new(true));
         let ticks = Arc::new(AtomicU64::new(0));
-        let pkt_samples = Arc::new(AtomicUsize::new(960));
-        MumbleMixerSource::new(buffers, speaker_volumes, volume, running, ticks, pkt_samples)
+        MumbleMixerSource::new(buffers, speaker_volumes, volume, running, ticks)
     }
 
     #[test]
-    fn adaptive_prebuffer_waits_for_second_60ms_packet_and_avoids_underrun() {
+    fn audio_leaves_at_the_rate_of_the_device() {
         let buffers: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
-        let svols: SpeakerVolumes = Arc::new(Mutex::new(HashMap::new()));
-        let pkt_samples = Arc::new(AtomicUsize::new(2880));
-        {
-            let mut bufs = buffers.lock().unwrap();
-            // One 60 ms packet (2880 < 3840 pre-buffer).
-            let _ = bufs.insert(1, VecDeque::from(vec![0.4_f32; 2880]));
-        }
-        let mut src = MumbleMixerSource::new(
-            buffers.clone(),
-            svols,
-            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(AtomicU64::new(0)),
-            pkt_samples,
-        );
-        // Must stay in pre-buffer while waiting for 2nd 60ms packet.
-        assert!((src.next().unwrap()).abs() < 1e-6);
-        assert!(!src.primed);
-
-        // Second 60 ms packet arrives -> 5760 >= 3840 -> primes and plays cleanly.
-        {
-            let mut bufs = buffers.lock().unwrap();
-            bufs.get_mut(&1).unwrap().extend(vec![0.4_f32; 2880]);
-        }
-        // Advance past the 5 ms underrun cooldown (240 samples).
-        let mut played = 0usize;
-        for _ in 0..6000 {
-            if src.next().unwrap().abs() > 0.1 {
-                played += 1;
-            }
-        }
-        assert!(src.primed);
-        assert!(played >= 5000, "expected full 2 packets to play cleanly, got {played}");
-    }
-
-    #[test]
-    fn adaptive_prebuffer_flushes_single_60ms_packet_after_timeout() {
-        let buffers: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
-        let svols: SpeakerVolumes = Arc::new(Mutex::new(HashMap::new()));
-        let pkt_samples = Arc::new(AtomicUsize::new(2880));
-        {
-            let mut bufs = buffers.lock().unwrap();
-            let _ = bufs.insert(1, VecDeque::from(vec![0.5_f32; 2880]));
-        }
-        let mut src = MumbleMixerSource::new(
-            buffers,
-            svols,
-            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(AtomicU64::new(0)),
-            pkt_samples,
-        );
-        let mut played_nonzero = false;
-        for _ in 0..6000 {
-            if src.next().unwrap().abs() > 0.1 {
-                played_nonzero = true;
-                break;
-            }
-        }
-        assert!(played_nonzero, "single 60 ms packet must flush after prime timeout");
-    }
-
-    #[test]
-    fn short_utterance_below_prebuffer_plays_after_prime_timeout() {
-        let buffers: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
-        let svols: SpeakerVolumes = Arc::new(Mutex::new(HashMap::new()));
-
-        // Push a short 20 ms utterance (960 samples < PRE_BUFFER_SAMPLES 1920).
-        {
-            let mut bufs = buffers.lock().unwrap();
-            let _ = bufs.insert(1, VecDeque::from(vec![0.42_f32; 960]));
-        }
-
-        let mut src = make_source(buffers, svols);
-        let mut played_nonzero = false;
-        // Within ~100 ms (4800 samples) the prime timeout must flush it.
-        for _ in 0..4800 {
-            let s = src.next().unwrap();
-            if s.abs() > 0.1 {
-                played_nonzero = true;
-                break;
-            }
-        }
-        assert!(played_nonzero, "short utterance below prebuffer must still play");
+        let _ = buffers.lock().unwrap().insert(1, VecDeque::from(vec![0.5_f32; 48_000]));
+        let source = make_source(buffers.clone(), Arc::new(Mutex::new(HashMap::new())));
+        let mut source = AtDeviceRate::new(source, NonZero::new(44_100).unwrap());
+        assert_eq!(source.sample_rate().get(), 44_100);
+        let played: Vec<f32> = source.by_ref().take(22_050).collect();
+        assert!(played[1_000..].iter().all(|s| (s - 0.5).abs() < 1e-3));
+        let left = buffers.lock().unwrap()[&1].len();
+        assert!((23_000..=24_000).contains(&left), "half a second is left, not {left}");
     }
 
     #[test]
@@ -831,7 +755,7 @@ mod tests {
         let buffers: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
         let svols: SpeakerVolumes = Arc::new(Mutex::new(HashMap::new()));
 
-        let total_samples = PRE_BUFFER_SAMPLES + MIX_CHUNK_SIZE;
+        let total_samples = 3 * MIX_CHUNK_SIZE;
         {
             let mut bufs = buffers.lock().unwrap();
             let buf = bufs.entry(1).or_default();
@@ -873,7 +797,7 @@ mod tests {
         let buffers: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
         let svols: SpeakerVolumes = Arc::new(Mutex::new(HashMap::new()));
 
-        let total_samples = PRE_BUFFER_SAMPLES + MIX_CHUNK_SIZE;
+        let total_samples = 3 * MIX_CHUNK_SIZE;
         {
             let mut bufs = buffers.lock().unwrap();
             let buf = bufs.entry(1).or_default();
@@ -936,65 +860,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn brief_underrun_does_not_trigger_reprime() {
-        let buffers: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
-        let svols: SpeakerVolumes = Arc::new(Mutex::new(HashMap::new()));
-
-        let total_samples = PRE_BUFFER_SAMPLES + MIX_CHUNK_SIZE;
-        {
-            let mut bufs = buffers.lock().unwrap();
-            let buf = bufs.entry(1).or_default();
-            for _ in 0..total_samples {
-                buf.push_back(0.5);
-            }
-        }
-
-        let mut src = make_source(buffers.clone(), svols);
-
-        for _ in 0..total_samples {
-            let _ = src.next();
-        }
-        assert!(src.primed, "should be primed after initial playback");
-
-        // Drain one full chunk's worth of underrun (MIX_CHUNK_SIZE samples).
-        // With the 5 ms back-off, this counts as
-        // MIX_CHUNK_SIZE / UNDERRUN_BACKOFF_SAMPLES empty refills.
-        for _ in 0..MIX_CHUNK_SIZE {
-            let _ = src.next();
-        }
-
-        let expected_empty = (MIX_CHUNK_SIZE / UNDERRUN_BACKOFF_SAMPLES) as u32;
-        assert!(src.primed, "should still be primed after a single-chunk underrun");
-        assert_eq!(
-            src.consecutive_empty, expected_empty,
-            "one chunk of underrun should count as {expected_empty} empty refills, not {}", src.consecutive_empty
-        );
-        assert_eq!(src.diag.reprime_count, 0, "no repriming should have occurred");
-    }
-
-    #[test]
-    fn every_utterance_starts_with_a_jitter_cushion() {
-        let buffers: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
-        let mut src = make_source(buffers.clone(), Arc::default());
-        src.observed_packet_samples = Arc::new(AtomicUsize::new(2880));
-        let receive_60ms = || {
-            let mut bufs = buffers.lock().unwrap();
-            bufs.entry(1).or_default().extend([0.4_f32; 2880]);
-        };
-        let mut loudest = |samples: usize| (0..samples).map(|_| src.next().unwrap().abs()).fold(0.0, f32::max);
-
-        receive_60ms();
-        receive_60ms();
-        assert!(loudest(5760 + 480) > 0.3, "first utterance is played");
-        let _ = loudest(14_400); // 300 ms pause between two sentences
-
-        receive_60ms();
-        assert!(loudest(1920) < 1e-3, "wait for the second packet instead of running dry after the first");
-        receive_60ms();
-        assert!(loudest(2880) > 0.3);
-    }
-
     /// Microphone that delivers `samples` and then goes silent without an error.
     struct StallingMic(usize);
     impl Iterator for StallingMic {
@@ -1049,7 +914,7 @@ mod tests {
         {
             let mut bufs = buffers.lock().unwrap();
             let buf = bufs.entry(1).or_default();
-            for _ in 0..(PRE_BUFFER_SAMPLES + MIX_CHUNK_SIZE) {
+            for _ in 0..(3 * MIX_CHUNK_SIZE) {
                 buf.push_back(0.5);
             }
         }
@@ -1113,7 +978,7 @@ mod tests {
 
         // Fill with a constant non-zero amplitude (e.g. peak of a
         // word's vowel formant).
-        let total_samples = PRE_BUFFER_SAMPLES + MIX_CHUNK_SIZE;
+        let total_samples = 3 * MIX_CHUNK_SIZE;
         const ANCHOR: f32 = 0.7;
         {
             let mut bufs = buffers.lock().unwrap();
@@ -1184,7 +1049,7 @@ mod tests {
         let buffers: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
         let svols: SpeakerVolumes = Arc::new(Mutex::new(HashMap::new()));
 
-        let total_samples = PRE_BUFFER_SAMPLES + MIX_CHUNK_SIZE;
+        let total_samples = 3 * MIX_CHUNK_SIZE;
         {
             let mut bufs = buffers.lock().unwrap();
             let buf = bufs.entry(1).or_default();

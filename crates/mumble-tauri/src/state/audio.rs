@@ -256,7 +256,6 @@ mod voice_pipeline {
                 speaker_buffers,
                 speaker_volumes,
             )?;
-            mixing_playback.set_observed_packet_samples(mixer.observed_packet_samples());
             mixing_playback
                 .start()
                 .map_err(|e| format!("Playback start: {e}"))?;
@@ -573,7 +572,6 @@ mod voice_pipeline {
                 speaker_buffers,
                 speaker_volumes,
             )?;
-            mixing_playback.set_observed_packet_samples(mixer.observed_packet_samples());
             mixing_playback
                 .start()
                 .map_err(|e| format!("Playback start: {e}"))?;
@@ -1086,7 +1084,7 @@ mod voice_pipeline {
         let route = crate::audio::output_route(selected_output.as_deref());
 
         let dead_playback;
-        let (output_vol, speaker_buffers, speaker_volumes, observed_pkt) = {
+        let (output_vol, speaker_buffers, speaker_volumes) = {
             let mut state = session.lock().map_err(|e| e.to_string())?;
             if state.audio.voice_state == VoiceState::Inactive {
                 return Ok(());
@@ -1095,7 +1093,6 @@ mod voice_pipeline {
                 return Ok(());
             };
             let buffers = mixer.buffers();
-            let observed = mixer.observed_packet_samples();
             let output_vol = state
                 .audio
                 .output_volume_handle
@@ -1114,7 +1111,7 @@ mod voice_pipeline {
                     if cfg!(target_os = "linux") { state.audio.mixing_playback.take() } else { None }
                 }
             };
-            (output_vol, buffers, speaker_volumes, observed)
+            (output_vol, buffers, speaker_volumes)
         };
         // Closing a stream can wait for its audio thread; do not hold up the
         // network loop, which needs the same lock for every voice packet.
@@ -1129,7 +1126,6 @@ mod voice_pipeline {
             speaker_buffers,
             speaker_volumes,
         )?;
-        fresh_pb.set_observed_packet_samples(observed_pkt);
         fresh_pb
             .start()
             .map_err(|e| format!("Playback recovery start: {e}"))?;

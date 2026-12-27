@@ -12,12 +12,12 @@
 //! [`InboundPipeline`]: super::pipeline::InboundPipeline
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::audio::decoder::{AudioDecoder, OpusDecoder};
 use crate::audio::encoder::EncodedPacket;
+use crate::audio::playout::{shorten, Adjust, Playout};
 use crate::audio::sample::{AudioFormat, SampleFormat};
 use crate::error::Result;
 
@@ -96,9 +96,11 @@ impl SpeakerDecoder {
 /// reads and mixes.
 pub struct AudioMixer {
     speakers: HashMap<u32, SpeakerDecoder>,
+    /// Kept when an utterance ends, so the next one starts with the delay
+    /// that this speaker's connection needs.
+    playouts: HashMap<u32, Playout>,
     buffers: SpeakerBuffers,
     format: AudioFormat,
-    observed_packet_samples: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for AudioMixer {
@@ -115,9 +117,9 @@ impl AudioMixer {
     pub fn new(buffers: SpeakerBuffers, format: AudioFormat) -> Self {
         Self {
             speakers: HashMap::new(),
+            playouts: HashMap::new(),
             buffers,
             format,
-            observed_packet_samples: Arc::new(AtomicUsize::new(960)),
         }
     }
 
@@ -126,15 +128,14 @@ impl AudioMixer {
         self.buffers.clone()
     }
 
-    /// Return a shared atomic hint of the largest active remote speaker's
-    /// decoded packet duration in mono samples (480..=2880 at 48 kHz).
-    pub fn observed_packet_samples(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.observed_packet_samples)
-    }
-
     /// Decode an incoming audio packet from `session` and queue the
     /// decoded samples in the corresponding speaker buffer.
     pub fn feed(&mut self, session: u32, packet: &EncodedPacket) -> Result<()> {
+        self.feed_at(Instant::now(), session, packet)
+    }
+
+    /// Like [`feed`](Self::feed) for a packet that arrived at `now`.
+    pub fn feed_at(&mut self, now: Instant, session: u32, packet: &EncodedPacket) -> Result<()> {
         // Detect stream restart: if the incoming sequence is much lower
         // than the last seen, the sender started a new voice stream.
         // Drop the stale decoder so Opus state from the old stream does
@@ -151,13 +152,16 @@ impl AudioMixer {
             }
         }
 
+        let mut starts_utterance = false;
         let speaker = match self.speakers.entry(session) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
+                starts_utterance = true;
                 e.insert(SpeakerDecoder::new(self.format)?)
             }
         };
-        let was_idle = speaker.last_activity.elapsed() > std::time::Duration::from_millis(500);
+        let was_idle =
+            now.saturating_duration_since(speaker.last_activity) > std::time::Duration::from_millis(500);
         if was_idle {
             speaker.expected_next_seq = None;
             speaker.last_seq = None;
@@ -167,7 +171,21 @@ impl AudioMixer {
         if speaker.last_seq.is_some_and(|last| packet.sequence < last) {
             return Ok(());
         }
-        speaker.last_activity = Instant::now();
+        speaker.last_activity = now;
+
+        let playout = self.playouts.entry(session).or_default();
+        let held_back = hold_back(
+            playout,
+            &self.buffers,
+            session,
+            now,
+            speaker.last_packet_samples,
+            starts_utterance || was_idle,
+        );
+        if held_back {
+            // The queue ends in silence now, ramp up from there.
+            speaker.prev_last_sample = Some(0.0);
+        }
 
         // The expected sequence comes from the previous packet's decoded
         // length in 10 ms units, so a later one means audio was lost.
@@ -259,13 +277,7 @@ impl AudioMixer {
         // want the crossfade dormant until the next discontinuity.
         speaker.prev_last_sample = None;
         push_samples(&self.buffers, session, &frame);
-        let max_pkt = self
-            .speakers
-            .values()
-            .map(|s| s.last_packet_samples)
-            .max()
-            .unwrap_or(960);
-        self.observed_packet_samples.store(max_pkt, Ordering::Relaxed);
+        playout.queued(now, queued_samples(&self.buffers, session));
         Ok(())
     }
 
@@ -284,6 +296,7 @@ impl AudioMixer {
     /// sample buffer - there is no further stream to drain.
     pub fn remove_speaker(&mut self, session: u32) {
         drop(self.speakers.remove(&session));
+        let _ = self.playouts.remove(&session);
         if let Ok(mut bufs) = self.buffers.lock() {
             let _ = bufs.remove(&session);
         }
@@ -311,9 +324,6 @@ impl AudioMixer {
         for id in &stale {
             let _ = self.speakers.remove(id);
         }
-        if self.speakers.is_empty() {
-            self.observed_packet_samples.store(960, Ordering::Relaxed);
-        }
         if let Ok(mut bufs) = self.buffers.lock() {
             for id in &stale {
                 let _ = bufs.remove(id);
@@ -327,7 +337,7 @@ impl AudioMixer {
     /// Reset all state (all speakers removed).
     pub fn reset(&mut self) {
         self.speakers.clear();
-        self.observed_packet_samples.store(960, Ordering::Relaxed);
+        self.playouts.clear();
         if let Ok(mut bufs) = self.buffers.lock() {
             bufs.clear();
         }
@@ -346,6 +356,35 @@ fn conceal(
         (0..units).map(|_| decoder.decode_lost()).collect()
     } else {
         Ok(vec![decoder.decode_missing(next, (units * SAMPLES_PER_SEQ_UNIT) as usize)?])
+    }
+}
+
+/// Adjust the delay of `session` before a packet is added.  Returns whether
+/// silence was put at the end of its queue.
+fn hold_back(
+    playout: &mut Playout,
+    buffers: &SpeakerBuffers,
+    session: u32,
+    now: Instant,
+    packet_samples: usize,
+    starts_utterance: bool,
+) -> bool {
+    let Ok(mut bufs) = buffers.lock() else {
+        return false;
+    };
+    let queue = bufs
+        .entry(session)
+        .or_insert_with(|| VecDeque::with_capacity(MAX_SPEAKER_BUFFER_SAMPLES));
+    match playout.arrived(now, queue.len(), packet_samples, starts_utterance) {
+        Adjust::Keep => false,
+        Adjust::Pad(silence) => {
+            queue.resize(queue.len() + silence, 0.0);
+            true
+        }
+        Adjust::Cut(limit) => {
+            playout.was_cut(shorten(queue, limit));
+            false
+        }
     }
 }
 
@@ -517,6 +556,7 @@ fn apply_cold_start_fade_in(frame: &mut crate::audio::sample::AudioFrame) {
 mod tests {
     #![allow(clippy::unwrap_used, reason = "unwrap is acceptable in test code")]
     use super::*;
+    use crate::audio::playout::FIRST_CUSHION;
     use crate::audio::sample::AudioFormat;
 
     fn make_buffers() -> SpeakerBuffers {
@@ -776,8 +816,8 @@ mod tests {
         // First packet: seq = 0 (1 packet = 20 ms = 2 protocol units).
         mixer.feed(7, &template).unwrap();
         let after_first = bufs.lock().unwrap()[&7].len();
-        // 20 ms decoded = 960 samples.
-        assert_eq!(after_first, 960);
+        // 20 ms decoded = 960 samples, after the initial delay.
+        assert_eq!(after_first, FIRST_CUSHION + 960);
 
         // Subsequent packets: seq advances by 2 per packet (matching
         // the 20 ms frame size).  No silence should ever be inserted.
@@ -1268,7 +1308,7 @@ mod tests {
         mixer.feed(7, &p_later).unwrap();
 
         let len = bufs.lock().unwrap()[&7].len();
-        assert_eq!(len, frame_size, "expected only 1 frame without silence padding");
+        assert_eq!(len, FIRST_CUSHION + frame_size, "a new utterance, not a gap to fill");
     }
 
     #[cfg(feature = "opus-codec")]
@@ -1304,34 +1344,47 @@ mod tests {
         assert!(mixer.speakers[&9].needs_fade_in);
     }
 
+    /// Samples of silence at the front of the queue of `session`.
+    #[cfg(feature = "opus-codec")]
+    fn held_back(bufs: &SpeakerBuffers, session: u32) -> usize {
+        bufs.lock().unwrap()[&session].iter().take_while(|s| **s == 0.0).count()
+    }
+
     #[cfg(feature = "opus-codec")]
     #[test]
-    fn observed_packet_samples_tracks_40ms_and_60ms_senders() {
-        use crate::audio::encoder::{AudioEncoder, OpusEncoder, OpusEncoderConfig};
-
+    fn someone_who_joins_in_is_held_back_on_their_own() {
         let bufs = make_buffers();
-        let mut mixer = AudioMixer::new(bufs, AudioFormat::MONO_48KHZ_F32);
-        let hint = mixer.observed_packet_samples();
-        assert_eq!(hint.load(Ordering::Relaxed), 960);
-
-        for (speaker, frame_size) in [(1, 480usize), (2, 1920), (3, 2880)] {
-            let cfg = OpusEncoderConfig {
-                frame_size,
-                ..OpusEncoderConfig::default()
-            };
-            let mut enc = OpusEncoder::new(cfg, AudioFormat::MONO_48KHZ_F32).unwrap();
-            let frame = crate::audio::sample::AudioFrame {
-                data: vec![0u8; frame_size * 4],
-                format: AudioFormat::MONO_48KHZ_F32,
-                sequence: 0,
-                is_silent: false,
-            };
-            let pkt = enc.encode(&frame).unwrap();
-            mixer.feed(speaker, &pkt).unwrap();
+        let mut mixer = AudioMixer::new(bufs.clone(), AudioFormat::MONO_48KHZ_F32);
+        let packets = tone_packets(960, 4);
+        for packet in &packets {
+            mixer.feed(1, packet).unwrap();
         }
-        assert_eq!(hint.load(Ordering::Relaxed), 2880);
-        mixer.reset();
-        assert_eq!(hint.load(Ordering::Relaxed), 960);
+        mixer.feed(2, &packets[0]).unwrap();
+        for session in [1, 2] {
+            let silence = held_back(&bufs, session);
+            assert!((1_900..2_400).contains(&silence), "speaker {session}: {silence}");
+        }
+    }
+
+    #[cfg(feature = "opus-codec")]
+    #[test]
+    fn the_next_utterance_starts_with_the_delay_the_last_one_needed() {
+        let bufs = make_buffers();
+        let mut mixer = AudioMixer::new(bufs.clone(), AudioFormat::MONO_48KHZ_F32);
+        let packets = tone_packets(960, 3);
+        let t0 = Instant::now();
+        let ms = std::time::Duration::from_millis;
+        mixer.feed_at(t0, 1, &packets[0]).unwrap();
+        // Everything is played, then 50 ms pass until the next packet.
+        bufs.lock().unwrap().get_mut(&1).unwrap().clear();
+        mixer.feed_at(t0 + ms(60 + 50), 1, &packets[1]).unwrap();
+        assert!((480..700).contains(&held_back(&bufs, 1)), "only the margin in mid-sentence");
+
+        mixer.reset_speaker(1);
+        bufs.lock().unwrap().get_mut(&1).unwrap().clear();
+        mixer.feed_at(t0 + ms(300), 1, &packets[2]).unwrap();
+        let silence = held_back(&bufs, 1);
+        assert!((4_750..5_300).contains(&silence), "40 + 50 + 10 ms, not {silence}");
     }
 
     /// `count` consecutive packets of a steady tone from a compliant sender.
@@ -1369,7 +1422,7 @@ mod tests {
                     mixer.feed(1, packet).unwrap();
                 }
             }
-            let audio: Vec<f32> = bufs.lock().unwrap()[&1].iter().copied().collect();
+            let audio: Vec<f32> = bufs.lock().unwrap()[&1].iter().copied().skip(FIRST_CUSHION).collect();
             assert_eq!(audio.len(), 5 * packet_samples, "timeline must not shrink ({packet_samples})");
             let concealed = &audio[3 * packet_samples..3 * packet_samples + 480];
             assert!(rms(concealed) > 0.1, "a loss must not sound like a dropout ({packet_samples})");
@@ -1387,7 +1440,7 @@ mod tests {
         for packet in &packets {
             mixer.feed(1, packet).unwrap();
         }
-        assert_eq!(bufs.lock().unwrap()[&1].len(), 6 * 960);
+        assert_eq!(bufs.lock().unwrap()[&1].len(), FIRST_CUSHION + 6 * 960);
     }
 
     #[test]
@@ -1398,6 +1451,6 @@ mod tests {
         for n in [0, 1, 3, 2, 4] {
             mixer.feed(1, &packets[n]).unwrap();
         }
-        assert_eq!(bufs.lock().unwrap()[&1].len(), 5 * 960, "its place was already concealed");
+        assert_eq!(bufs.lock().unwrap()[&1].len(), FIRST_CUSHION + 5 * 960, "its place was already concealed");
     }
 }
