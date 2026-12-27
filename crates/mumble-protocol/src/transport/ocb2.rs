@@ -115,9 +115,8 @@ impl Ocb2CryptState {
         self.encrypt_iv.copy_from_slice(client_nonce);
         self.decrypt_iv.copy_from_slice(server_nonce);
         self.cipher = Aes128::new(key.into());
-        // Initialize history so it cannot match decrypt_iv[1] on the first packet.
-        // Use the bitwise complement of server_nonce[1] so the first check always passes.
-        self.decrypt_history = [!server_nonce[1]; 256];
+        // Initialize history so it cannot match decrypt_iv[1] (or +/-1) on the first packet.
+        self.decrypt_history = [server_nonce[1] ^ 0xAA; 256];
         self.initialized = true;
         Ok(())
     }
@@ -127,12 +126,20 @@ impl Ocb2CryptState {
     pub fn set_decrypt_iv(&mut self, server_nonce: &[u8]) {
         if server_nonce.len() == AES_BLOCK_SIZE {
             self.decrypt_iv.copy_from_slice(server_nonce);
+            self.decrypt_history = [server_nonce[1] ^ 0xAA; 256];
+            self.stats.resync += 1;
         }
     }
 
     /// Get the current encrypt nonce (`client_nonce`) for resync requests.
     pub fn encrypt_iv(&self) -> &[u8; AES_BLOCK_SIZE] {
         &self.encrypt_iv
+    }
+
+    /// Restore the outbound encrypt nonce (`client_nonce`) after a failed or
+    /// blocked UDP send so unsent packets do not advance the counter.
+    pub fn restore_encrypt_iv(&mut self, iv: [u8; AES_BLOCK_SIZE]) {
+        self.encrypt_iv = iv;
     }
 }
 
@@ -184,50 +191,16 @@ impl CryptState for Ocb2CryptState {
         let tag_bytes = &data[1..4];
         let ciphertext = &data[4..];
 
-        // Save IV state for rollback on auth failure
         let save_iv = self.decrypt_iv;
-        let mut late: i32 = 0;
-        let mut lost: i32 = 0;
-        let mut restore = false;
 
         // Determine nonce state from the received IV byte
-        if self.decrypt_iv[0].wrapping_add(1) == iv_byte {
-            // In-sequence: next expected packet
-            if iv_byte > self.decrypt_iv[0] {
-                self.decrypt_iv[0] = iv_byte;
-            } else if iv_byte < self.decrypt_iv[0] {
-                // Overflow from 255 -> 0: carry into higher bytes
-                self.decrypt_iv[0] = iv_byte;
-                carry_iv_bytes(&mut self.decrypt_iv);
-            } else {
-                // iv_byte == decrypt_iv[0] should not happen for +1 case
-                self.decrypt_iv[0] = iv_byte;
-            }
-        } else {
-            // Out-of-sequence: compute signed distance
-            let mut diff = iv_byte as i32 - self.decrypt_iv[0] as i32;
-            if diff > 128 {
-                diff -= 256;
-            } else if diff < -128 {
-                diff += 256;
-            }
-
-            if (iv_byte < self.decrypt_iv[0]) && (diff > -30) && (diff < 0) {
-                // Late packet (arrived after we moved past it)
-                late = 1;
-                lost = -1;
-                self.decrypt_iv[0] = iv_byte;
-                restore = true;
-            } else if (iv_byte > self.decrypt_iv[0]) && (diff > 0) && (diff < 30) {
-                // Skipped some packets
-                lost = iv_byte as i32 - self.decrypt_iv[0] as i32 - 1;
-                self.decrypt_iv[0] = iv_byte;
-            } else {
-                // Major desync - way out of range
+        let (late, lost, restore) = match self.advance_decrypt_iv(iv_byte) {
+            Ok(v) => v,
+            Err(e) => {
                 self.decrypt_iv = save_iv;
-                return Err(Error::InvalidState("OCB2 nonce out of range".into()));
+                return Err(e);
             }
-        }
+        };
 
         // Replay detection
         if self.decrypt_history[self.decrypt_iv[0] as usize] == self.decrypt_iv[1] {
@@ -267,8 +240,8 @@ impl CryptState for Ocb2CryptState {
         }
         if lost > 0 {
             self.stats.lost += lost as u32;
-        } else if (self.stats.late as i32) > lost.abs() {
-            self.stats.late -= lost.unsigned_abs();
+        } else if lost < 0 {
+            self.stats.lost = self.stats.lost.saturating_sub(lost.unsigned_abs());
         }
 
         Ok(plaintext)
@@ -464,6 +437,55 @@ fn carry_iv_bytes(iv: &mut [u8]) {
         *byte = byte.wrapping_add(1);
         if *byte != 0 {
             break;
+        }
+    }
+}
+
+fn borrow_iv_bytes(iv: &mut [u8]) {
+    for byte in iv.iter_mut().skip(1) {
+        let prev = *byte;
+        *byte = prev.wrapping_sub(1);
+        if prev != 0 {
+            break;
+        }
+    }
+}
+
+impl Ocb2CryptState {
+    fn advance_decrypt_iv(&mut self, iv_byte: u8) -> Result<(i32, i32, bool)> {
+        if self.decrypt_iv[0].wrapping_add(1) == iv_byte {
+            if iv_byte < self.decrypt_iv[0] {
+                carry_iv_bytes(&mut self.decrypt_iv);
+            }
+            self.decrypt_iv[0] = iv_byte;
+            return Ok((0, 0, false));
+        }
+
+        let mut diff = iv_byte as i32 - self.decrypt_iv[0] as i32;
+        if diff > 128 {
+            diff -= 256;
+        } else if diff < -128 {
+            diff += 256;
+        }
+
+        if (iv_byte < self.decrypt_iv[0]) && (diff > -30) && (diff < 0) {
+            self.decrypt_iv[0] = iv_byte;
+            Ok((1, -1, true))
+        } else if (iv_byte > self.decrypt_iv[0]) && (diff > -30) && (diff < 0) {
+            self.decrypt_iv[0] = iv_byte;
+            borrow_iv_bytes(&mut self.decrypt_iv);
+            Ok((1, -1, true))
+        } else if (iv_byte > self.decrypt_iv[0]) && (diff > 0) {
+            let lost = iv_byte as i32 - self.decrypt_iv[0] as i32 - 1;
+            self.decrypt_iv[0] = iv_byte;
+            Ok((0, lost, false))
+        } else if (iv_byte < self.decrypt_iv[0]) && (diff > 0) {
+            let lost = 256 - self.decrypt_iv[0] as i32 + iv_byte as i32 - 1;
+            self.decrypt_iv[0] = iv_byte;
+            carry_iv_bytes(&mut self.decrypt_iv);
+            Ok((0, lost, false))
+        } else {
+            Err(Error::InvalidState("OCB2 nonce out of range".into()))
         }
     }
 }
@@ -712,5 +734,110 @@ mod tests {
 
         // Replay enc1 - should fail (same iv[0]/iv[1] pair seen)
         assert!(receiver.decrypt(&enc1).is_err());
+    }
+
+    #[test]
+    fn lost_packet_across_255_to_0_wrap_carries_iv() {
+        let mut nonce = [0u8; 16];
+        nonce[0] = 0xFD;
+        let mut sender = Ocb2CryptState::new();
+        sender.set_key(&[0x77; 16], &nonce, &[0; 16]).unwrap();
+        let mut receiver = Ocb2CryptState::new();
+        receiver.set_key(&[0x77; 16], &[0; 16], &nonce).unwrap();
+
+        // Packet 0xFE arrives normally.
+        let p_fe = sender.encrypt(b"fe").unwrap();
+        assert_eq!(receiver.decrypt(&p_fe).unwrap(), b"fe");
+
+        // Packet 0xFF and 0x00 are dropped; 0x01 arrives.
+        let _dropped_ff = sender.encrypt(b"ff").unwrap();
+        let _dropped_00 = sender.encrypt(b"00").unwrap();
+        let p_01 = sender.encrypt(b"01").unwrap();
+        assert_eq!(receiver.decrypt(&p_01).unwrap(), b"01");
+        assert_eq!(receiver.stats.lost, 2);
+        assert_eq!(receiver.decrypt_iv[1], 1);
+
+        // Next packet 0x02 also decrypts cleanly.
+        let p_02 = sender.encrypt(b"02").unwrap();
+        assert_eq!(receiver.decrypt(&p_02).unwrap(), b"02");
+    }
+
+    #[test]
+    fn late_packet_across_0_to_255_wrap_borrows_iv() {
+        let mut nonce = [0u8; 16];
+        nonce[0] = 0xFE;
+        nonce[1] = 0x03;
+        let mut sender = Ocb2CryptState::new();
+        sender.set_key(&[0x88; 16], &nonce, &[0; 16]).unwrap();
+        let mut receiver = Ocb2CryptState::new();
+        receiver.set_key(&[0x88; 16], &[0; 16], &nonce).unwrap();
+
+        let p_ff = sender.encrypt(b"late-ff").unwrap();
+        let _dropped_00 = sender.encrypt(b"00").unwrap();
+        let p_01 = sender.encrypt(b"01").unwrap();
+
+        // Deliver 0x01 first, then late 0xFF across wrap.
+        assert_eq!(receiver.decrypt(&p_01).unwrap(), b"01");
+        assert_eq!(receiver.stats.lost, 2);
+
+        assert_eq!(receiver.decrypt(&p_ff).unwrap(), b"late-ff");
+        assert_eq!(receiver.stats.late, 1);
+        assert_eq!(receiver.stats.lost, 1);
+        assert_eq!(receiver.decrypt_iv[0], 0x01);
+        assert_eq!(receiver.decrypt_iv[1], 0x04);
+    }
+
+    #[test]
+    fn burst_loss_100_packets_across_wrap_recovers_without_resync() {
+        let mut nonce = [0u8; 16];
+        nonce[0] = 0xDC; // 220
+        let mut sender = Ocb2CryptState::new();
+        sender.set_key(&[0x99; 16], &nonce, &[0; 16]).unwrap();
+        let mut receiver = Ocb2CryptState::new();
+        receiver.set_key(&[0x99; 16], &[0; 16], &nonce).unwrap();
+
+        for _ in 0..100 {
+            let _ = sender.encrypt(b"lost").unwrap();
+        }
+        let p_after = sender.encrypt(b"recovered").unwrap();
+        assert_eq!(receiver.decrypt(&p_after).unwrap(), b"recovered");
+        assert_eq!(receiver.stats.lost, 100);
+    }
+
+    #[test]
+    fn set_decrypt_iv_resets_history_and_increments_resync_stat() {
+        let mut sender_nonce = [0u8; 16];
+        sender_nonce[0] = 0xFF;
+        sender_nonce[1] = 0x7F;
+        let mut sender = Ocb2CryptState::new();
+        sender.set_key(&[0xAA; 16], &sender_nonce, &[0; 16]).unwrap();
+
+        let mut receiver = Ocb2CryptState::new();
+        receiver.set_key(&[0xAA; 16], &[0; 16], &[0; 16]).unwrap();
+
+        // Pollute decrypt_history[0] with 0x80 (the next byte after carry).
+        receiver.decrypt_history[0] = 0x80;
+        receiver.set_decrypt_iv(&sender_nonce);
+        assert_eq!(receiver.stats.resync, 1);
+
+        // Next packet wraps 0xFF -> 0x00 and increments byte[1] from 0x7F to 0x80.
+        let p = sender.encrypt(b"after-resync-wrap").unwrap();
+        assert_eq!(receiver.decrypt(&p).unwrap(), b"after-resync-wrap");
+    }
+
+    #[test]
+    fn restore_encrypt_iv_prevents_desync_on_failed_send() {
+        let mut sender = Ocb2CryptState::new();
+        sender.set_key(&[0xBB; 16], &[0; 16], &[0; 16]).unwrap();
+        let mut receiver = Ocb2CryptState::new();
+        receiver.set_key(&[0xBB; 16], &[0; 16], &[0; 16]).unwrap();
+
+        let saved_iv = *sender.encrypt_iv();
+        let _unsent = sender.encrypt(b"would-block").unwrap();
+        sender.restore_encrypt_iv(saved_iv);
+
+        let sent = sender.encrypt(b"actually-sent").unwrap();
+        assert_eq!(receiver.decrypt(&sent).unwrap(), b"actually-sent");
+        assert_eq!(receiver.stats.lost, 0);
     }
 }

@@ -767,6 +767,60 @@ export interface AudioSettings {
 
 export type VoiceState = "inactive" | "active" | "muted";
 
+export type TxHealthStatus =
+  | "muted"
+  | "standby"
+  | "transmitting"
+  | "server_muted"
+  | "capture_error"
+  | "capture_stalled"
+  | "mic_silent"
+  | "gated_out"
+  | "queue_dropped"
+  | "server_not_receiving";
+
+export interface TxHealthEvent {
+  timestamp_ms: number;
+  kind: string;
+  detail: string;
+}
+
+export interface TxAudioHealth {
+  status: TxHealthStatus;
+  voice_state: VoiceState;
+  backend: string;
+  input_device: string | null;
+  udp_active: boolean;
+  noise_gate_enabled: boolean;
+  vad_threshold: number;
+  raw_rms: number;
+  raw_peak: number;
+  processed_rms: number;
+  gate_open: boolean;
+  server_muted: boolean;
+  server_suppressed: boolean;
+  frames_captured: number;
+  frames_silenced: number;
+  packets_encoded: number;
+  packets_dropped: number;
+  udp_audio_sent: number;
+  tcp_audio_sent: number;
+  udp_send_fallbacks: number;
+  server_resync_requests: number;
+  client_nonce_resyncs_sent: number;
+  server_udp_good: number;
+  server_udp_late: number;
+  server_udp_lost: number;
+  server_udp_resync: number;
+  client_udp_good: number;
+  udp_pongs_received: number;
+  last_frame_age_ms: number | null;
+  capture_restarts: number;
+  recovery_attempts: number;
+  capture_error: string | null;
+  recent_events: TxHealthEvent[];
+}
+
 /** Noise-suppression backend selectable from the audio settings.
  *  Mirrors `mumble_protocol::audio::filter::denoiser::NoiseSuppressionAlgorithm`. */
 export type NoiseSuppressionAlgorithm =

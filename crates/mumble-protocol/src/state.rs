@@ -134,14 +134,16 @@ pub struct PingStats {
     pub tcp_ping_avg: f32,
     /// Running variance of TCP round-trip time (ms^2).
     pub tcp_ping_var: f32,
-    /// Number of UDP pings sent (placeholder - not yet implemented).
+    /// Number of UDP pings sent.
     pub udp_packets: u32,
     /// Running average UDP round-trip time in milliseconds.
     pub udp_ping_avg: f32,
     /// Running variance of UDP round-trip time (ms^2).
     pub udp_ping_var: f32,
-    /// Count used internally for incremental variance (Welford's algorithm).
+    /// Count used internally for incremental TCP variance (Welford's algorithm).
     count: u32,
+    /// Count used internally for incremental UDP variance (Welford's algorithm).
+    udp_count: u32,
 }
 
 impl PingStats {
@@ -155,6 +157,18 @@ impl PingStats {
         self.tcp_ping_avg += delta / n;
         let delta2 = rtt_ms - self.tcp_ping_avg;
         self.tcp_ping_var += (delta * delta2 - self.tcp_ping_var) / n;
+    }
+
+    /// Record a new UDP RTT sample using Welford's online algorithm
+    /// for numerically stable mean and variance.
+    pub fn record_udp_rtt(&mut self, rtt_ms: f32) {
+        self.udp_packets += 1;
+        self.udp_count += 1;
+        let n = self.udp_count as f32;
+        let delta = rtt_ms - self.udp_ping_avg;
+        self.udp_ping_avg += delta / n;
+        let delta2 = rtt_ms - self.udp_ping_avg;
+        self.udp_ping_var += (delta * delta2 - self.udp_ping_var) / n;
     }
 }
 
@@ -403,6 +417,15 @@ impl ServerState {
     pub fn record_tcp_ping(&self, rtt_ms: f32) {
         if let Ok(mut stats) = self.ping_stats.lock() {
             stats.record_tcp_rtt(rtt_ms);
+        }
+    }
+
+    /// Record a UDP ping round-trip sample.
+    ///
+    /// Called by the event loop when the server echoes back our UDP `Ping`.
+    pub fn record_udp_ping(&self, rtt_ms: f32) {
+        if let Ok(mut stats) = self.ping_stats.lock() {
+            stats.record_udp_rtt(rtt_ms);
         }
     }
 }
@@ -723,5 +746,16 @@ mod tests {
         assert_eq!(ch.pchat_protocol, Some(PchatProtocol::SignalV1));
         assert_eq!(ch.pchat_max_history, Some(500));
         assert_eq!(ch.pchat_retention_days, Some(30));
+    }
+
+    #[test]
+    fn ping_stats_record_udp_rtt_updates_average_and_count() {
+        let mut stats = PingStats::default();
+        stats.record_udp_rtt(10.0);
+        stats.record_udp_rtt(20.0);
+        stats.record_udp_rtt(30.0);
+        assert_eq!(stats.udp_packets, 3);
+        assert!((stats.udp_ping_avg - 20.0).abs() < 1e-4);
+        assert!(stats.udp_ping_var > 0.0);
     }
 }

@@ -1139,6 +1139,177 @@ pub enum VoiceState {
     Muted,
 }
 
+/// Diagnosed status of the outbound (TX) microphone-to-server audio pipeline.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TxHealthStatus {
+    /// Microphone is muted or voice calling is inactive.
+    #[default]
+    Muted,
+    /// Voice is active and mic capture is healthy, waiting for speech above gate.
+    Standby,
+    /// Outbound speech packets are actively being encoded and sent.
+    Transmitting,
+    /// Server has muted or suppressed this user.
+    ServerMuted,
+    /// Capture device/stream reported an error.
+    CaptureError,
+    /// Capture stream stopped delivering frames for >= 3.5 s.
+    CaptureStalled,
+    /// Capture is delivering frames, but all samples are digital silence (0.0) for >= 4 s.
+    MicSilent,
+    /// Raw microphone signal is present, but the noise gate/filter is blocking it.
+    GatedOut,
+    /// Encoded outbound packets are being dropped in a full queue.
+    QueueDropped,
+    /// UDP audio packets are being sent, but server Ping replies report no receipt.
+    ServerNotReceiving,
+}
+
+/// Timestamped outbound audio health event for diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TxHealthEvent {
+    /// Unix timestamp in milliseconds when the event occurred.
+    pub timestamp_ms: u64,
+    /// Short machine-readable event kind (e.g. `capture_error`, `ocb2_resync_sent`).
+    pub kind: String,
+    /// Human-readable description of what happened.
+    pub detail: String,
+}
+
+/// Live outbound (TX) audio health snapshot emitted via `"tx-audio-health"`
+/// and returned by `get_tx_audio_health`.
+#[derive(Debug, Clone, Serialize)]
+pub struct TxAudioHealthPayload {
+    /// Diagnosed TX pipeline status.
+    pub status: TxHealthStatus,
+    /// Current local voice state.
+    pub voice_state: VoiceState,
+    /// Active audio backend (`"rodio"`, `"cpal"`, or `"oboe"`).
+    pub backend: String,
+    /// Selected input device name (`None` = system default).
+    pub input_device: Option<String>,
+    /// Whether outbound audio is currently sent over UDP (`false` = TCP tunnel).
+    pub udp_active: bool,
+    /// Whether noise suppression + noise gate are enabled.
+    pub noise_gate_enabled: bool,
+    /// Configured noise-gate open threshold (linear RMS 0..1).
+    pub vad_threshold: f32,
+    /// Peak raw RMS observed in the latest 100 ms window.
+    pub raw_rms: f32,
+    /// Peak raw sample amplitude observed in the latest 100 ms window.
+    pub raw_peak: f32,
+    /// Peak post-AGC/denoiser RMS (before noise gate) in the latest 100 ms window.
+    pub processed_rms: f32,
+    /// Whether the noise gate is currently open.
+    pub gate_open: bool,
+    /// Whether the server has muted this user (`UserState.mute`).
+    pub server_muted: bool,
+    /// Whether the server has suppressed this user (`UserState.suppress`).
+    pub server_suppressed: bool,
+    /// Total frames read from the capture device.
+    pub frames_captured: u64,
+    /// Total frames silenced by the noise gate.
+    pub frames_silenced: u64,
+    /// Total Opus packets encoded (including terminators).
+    pub packets_encoded: u64,
+    /// Total packets dropped due to full send queues.
+    pub packets_dropped: u64,
+    /// Outbound audio packets sent via UDP.
+    pub udp_audio_sent: u64,
+    /// Outbound audio packets sent via TCP tunnel.
+    pub tcp_audio_sent: u64,
+    /// UDP send attempts that fell back to TCP tunnel.
+    pub udp_send_fallbacks: u64,
+    /// Empty `CryptSetup` resync requests received from the server.
+    pub server_resync_requests: u64,
+    /// `CryptSetup` replies carrying `client_nonce` sent to the server.
+    pub client_nonce_resyncs_sent: u64,
+    /// Server-reported count of good UDP packets received from us.
+    pub server_udp_good: u32,
+    /// Server-reported count of late UDP packets received from us.
+    pub server_udp_late: u32,
+    /// Server-reported count of lost UDP packets from us.
+    pub server_udp_lost: u32,
+    /// Server-reported count of UDP resyncs for us.
+    pub server_udp_resync: u32,
+    /// Local client count of good UDP packets decrypted from the server (RX).
+    pub client_udp_good: u32,
+    /// UDP ping replies received from the server.
+    pub udp_pongs_received: u64,
+    /// Milliseconds elapsed since the last frame was read from capture.
+    pub last_frame_age_ms: Option<u64>,
+    /// Number of automatic capture restarts performed in this session.
+    pub capture_restarts: u32,
+    /// Consecutive recovery attempts since last healthy capture period.
+    pub recovery_attempts: u32,
+    /// Latest capture/stream error message, if any.
+    pub capture_error: Option<String>,
+    /// Whether automatic UDP -> TCP tunnel fallback is currently active.
+    pub udp_fallback_active: bool,
+    /// Number of automatic UDP -> TCP fallbacks in this connection.
+    pub udp_fallbacks: u64,
+    /// Number of automatic UDP recoveries from TCP fallback.
+    pub udp_recoveries: u64,
+    /// Total inbound UDP packets that failed OCB2 decryption.
+    pub rx_decrypt_errors: u64,
+    /// Total `CryptSetup` resync requests sent by the client on RX errors.
+    pub rx_resyncs_requested: u64,
+    /// Total OCB2 RX resyncs applied from server `CryptSetup` nonces.
+    pub rx_resyncs_applied: u64,
+    /// Number of automatic inbound playback stream restarts.
+    pub playback_restarts: u32,
+    /// Recent diagnostic events (newest last, capped at 10).
+    pub recent_events: Vec<TxHealthEvent>,
+}
+
+impl Default for TxAudioHealthPayload {
+    fn default() -> Self {
+        Self {
+            status: TxHealthStatus::Muted,
+            voice_state: VoiceState::Inactive,
+            backend: crate::audio::backend_name().to_string(),
+            input_device: None,
+            udp_active: false,
+            noise_gate_enabled: true,
+            vad_threshold: 0.01,
+            raw_rms: 0.0,
+            raw_peak: 0.0,
+            processed_rms: 0.0,
+            gate_open: false,
+            server_muted: false,
+            server_suppressed: false,
+            frames_captured: 0,
+            frames_silenced: 0,
+            packets_encoded: 0,
+            packets_dropped: 0,
+            udp_audio_sent: 0,
+            tcp_audio_sent: 0,
+            udp_send_fallbacks: 0,
+            server_resync_requests: 0,
+            client_nonce_resyncs_sent: 0,
+            server_udp_good: 0,
+            server_udp_late: 0,
+            server_udp_lost: 0,
+            server_udp_resync: 0,
+            client_udp_good: 0,
+            udp_pongs_received: 0,
+            last_frame_age_ms: None,
+            capture_restarts: 0,
+            recovery_attempts: 0,
+            capture_error: None,
+            udp_fallback_active: false,
+            udp_fallbacks: 0,
+            udp_recoveries: 0,
+            rx_decrypt_errors: 0,
+            rx_resyncs_requested: 0,
+            rx_resyncs_applied: 0,
+            playback_restarts: 0,
+            recent_events: Vec::new(),
+        }
+    }
+}
+
 // --- Onboarding workflow types ------------------------------------
 
 /// Single answer chip on a multiple-choice onboarding question.

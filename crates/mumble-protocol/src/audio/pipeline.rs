@@ -18,7 +18,7 @@ use crate::audio::decoder::AudioDecoder;
 use crate::audio::encoder::{AudioEncoder, EncodedPacket};
 use crate::audio::filter::FilterChain;
 use crate::audio::playback::AudioPlayback;
-use crate::audio::sample::SampleFormat;
+use crate::audio::sample::{AudioFormat, AudioFrame, SampleFormat};
 use crate::error::Result;
 
 /// Number of samples to crossfade at frame boundaries to smooth
@@ -43,8 +43,24 @@ pub enum OutboundTick {
     /// Frame was captured but silenced by the noise gate - keep draining
     /// the capture buffer but do **not** send anything.
     Silence,
+    /// Captured 10 ms frame passed the filter chain and is being accumulated
+    /// until a full encoder packet (e.g. 20/40/60 ms) is ready.
+    Buffering,
     /// Capture buffer is empty - no data available yet.
     NoData,
+}
+
+/// Frame-level amplitude and noise-gate telemetry from a single outbound tick.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutboundTickMetrics {
+    /// RMS amplitude measured on the raw captured frame before any filter.
+    pub raw_rms: f32,
+    /// Peak amplitude measured on the raw captured frame before any filter.
+    pub raw_peak: f32,
+    /// RMS amplitude after AGC/denoiser and immediately before the noise gate.
+    pub processed_rms: f32,
+    /// Whether the frame passed the noise gate (`!frame.is_silent`).
+    pub gate_open: bool,
 }
 
 /// Drives the microphone -> network direction.
@@ -65,6 +81,11 @@ pub struct OutboundPipeline {
     /// Tracks whether we were sending speech on the previous tick,
     /// so we can emit a terminator when speech ends.
     was_talking: bool,
+    /// Accumulation buffer used when capture delivers smaller DSP frames
+    /// (e.g. 10 ms = 480 samples) than the encoder packet duration (20/40/60 ms).
+    encode_accum: Vec<f32>,
+    accum_format: Option<AudioFormat>,
+    accum_seq: u64,
 }
 
 impl std::fmt::Debug for OutboundPipeline {
@@ -88,6 +109,9 @@ impl OutboundPipeline {
             filters,
             encoder,
             was_talking: false,
+            encode_accum: Vec::new(),
+            accum_format: None,
+            accum_seq: 0,
         }
     }
 
@@ -102,11 +126,17 @@ impl OutboundPipeline {
     /// - `Silence` - frame was silenced; keep draining but don't send.
     /// - `NoData` - capture buffer empty; stop draining for this tick.
     pub fn tick(&mut self) -> Result<OutboundTick> {
+        self.tick_with_metrics().map(|(tick, _)| tick)
+    }
+
+    /// Read one frame from capture, process it, encode it, and return
+    /// both the [`OutboundTick`] and pre-/post-filter level metrics.
+    pub fn tick_with_metrics(&mut self) -> Result<(OutboundTick, OutboundTickMetrics)> {
         let frame = match self.capture.read_frame() {
             Ok(f) => f,
             Err(crate::error::Error::NotEnoughSamples) => {
                 // Expected: not enough samples yet - non-blocking.
-                return Ok(OutboundTick::NoData);
+                return Ok((OutboundTick::NoData, OutboundTickMetrics::default()));
             }
             Err(e) => {
                 // Genuine device failure - propagate so caller can log.
@@ -115,14 +145,38 @@ impl OutboundPipeline {
         };
 
         let mut frame = frame;
-        self.filters.process(&mut frame)?;
+        let (raw_rms, raw_peak, processed_rms) = self.filters.process_measured(&mut frame)?;
+        let gate_open = !frame.is_silent;
+        let metrics = OutboundTickMetrics {
+            raw_rms,
+            raw_peak,
+            processed_rms,
+            gate_open,
+        };
 
+        let tick = if let Some(target_samples) = self.encoder.frame_size_samples() {
+            let channels = usize::from(frame.format.channels.max(1));
+            let target_total = target_samples * channels;
+            if frame.format.sample_format == SampleFormat::F32
+                && frame.as_f32_samples().len() < target_total
+            {
+                self.tick_accumulated(&frame, target_total)?
+            } else {
+                self.encode_direct(&frame)?
+            }
+        } else {
+            self.encode_direct(&frame)?
+        };
+        Ok((tick, metrics))
+    }
+
+    fn encode_direct(&mut self, frame: &AudioFrame) -> Result<OutboundTick> {
         if frame.is_silent {
             if self.was_talking {
                 // Speech just ended - encode one last (silent) frame as
                 // a terminator so the server/receiver know we stopped.
                 self.was_talking = false;
-                let packet = self.encoder.encode(&frame)?;
+                let packet = self.encoder.encode(frame)?;
                 Ok(OutboundTick::Terminator(packet))
             } else {
                 // Still silent - don't waste bandwidth.
@@ -130,17 +184,50 @@ impl OutboundPipeline {
             }
         } else {
             // NOTE: we intentionally do NOT reset the encoder here.
-            // The previous code called self.encoder.reset() which creates
-            // an entirely new Opus encoder instance (zeroing sequence
-            // numbers and prediction state).  That hard reset causes an
-            // audible pop/click at every silence-to-speech transition
-            // because the decoder sees a discontinuity.  Opus handles
-            // silence-to-speech transitions gracefully on its own via
-            // its internal state management.
+            // Opus handles silence-to-speech transitions gracefully on its own.
             self.was_talking = true;
-            let packet = self.encoder.encode(&frame)?;
+            let packet = self.encoder.encode(frame)?;
             Ok(OutboundTick::Audio(packet))
         }
+    }
+
+    fn tick_accumulated(
+        &mut self,
+        frame: &AudioFrame,
+        target_total: usize,
+    ) -> Result<OutboundTick> {
+        if frame.is_silent {
+            if !self.was_talking {
+                self.encode_accum.clear();
+                return Ok(OutboundTick::Silence);
+            }
+            self.was_talking = false;
+            let remaining = target_total.saturating_sub(self.encode_accum.len());
+            let samples = frame.as_f32_samples();
+            let take = remaining.min(samples.len());
+            self.encode_accum.extend_from_slice(&samples[..take]);
+            self.encode_accum.resize(target_total, 0.0);
+            let fmt = self.accum_format.unwrap_or(frame.format);
+            let seq = self.accum_seq;
+            let padded = build_f32_frame(&self.encode_accum, fmt, seq, true);
+            self.encode_accum.clear();
+            let packet = self.encoder.encode(&padded)?;
+            return Ok(OutboundTick::Terminator(packet));
+        }
+
+        self.was_talking = true;
+        self.encode_accum.extend_from_slice(frame.as_f32_samples());
+        self.accum_format = Some(frame.format);
+        self.accum_seq = frame.sequence;
+
+        if self.encode_accum.len() < target_total {
+            return Ok(OutboundTick::Buffering);
+        }
+
+        let chunk: Vec<f32> = self.encode_accum.drain(..target_total).collect();
+        let pkt_frame = build_f32_frame(&chunk, frame.format, frame.sequence, false);
+        let packet = self.encoder.encode(&pkt_frame)?;
+        Ok(OutboundTick::Audio(packet))
     }
 
     /// Start the capture source.
@@ -158,11 +245,32 @@ impl OutboundPipeline {
         self.filters.reset();
         self.encoder.reset();
         self.was_talking = false;
+        self.encode_accum.clear();
+        self.accum_format = None;
+        self.accum_seq = 0;
     }
 
     /// Mutable access to the filter chain (enable/disable at runtime).
     pub fn filters_mut(&mut self) -> &mut FilterChain {
         &mut self.filters
+    }
+}
+
+fn build_f32_frame(
+    samples: &[f32],
+    format: AudioFormat,
+    sequence: u64,
+    is_silent: bool,
+) -> AudioFrame {
+    let mut data = Vec::with_capacity(samples.len() * 4);
+    for &s in samples {
+        data.extend_from_slice(&s.to_ne_bytes());
+    }
+    AudioFrame {
+        data,
+        format,
+        sequence,
+        is_silent,
     }
 }
 
@@ -278,7 +386,7 @@ impl InboundPipeline {
     /// `CROSSFADE_LEN` samples the correction fades to zero via a
     /// raised-cosine window.  This removes clicks without smearing
     /// the signal.
-    fn apply_boundary_crossfade(&mut self, frame: &mut crate::audio::sample::AudioFrame) {
+    fn apply_boundary_crossfade(&mut self, frame: &mut AudioFrame) {
         if frame.format.sample_format != SampleFormat::F32 {
             return;
         }
@@ -516,8 +624,10 @@ mod tests {
             .build()?;
 
         pipeline.start()?;
-        // SilentCapture produces all-zero frames. Without a noise gate
-        // the `is_silent` flag stays false, so this should yield Audio.
+        // SilentCapture produces 480-sample (10 ms) frames while the default
+        // OpusEncoder expects 960 samples (20 ms), so the first tick buffers
+        // and the second tick emits Audio.
+        assert!(matches!(pipeline.tick()?, OutboundTick::Buffering));
         let result = pipeline.tick()?;
         assert!(matches!(result, OutboundTick::Audio(_)));
         Ok(())
@@ -695,6 +805,149 @@ mod tests {
 
         pipeline.start()?;
         pipeline.tick(&packet)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "opus-codec")]
+    #[test]
+    fn tick_with_metrics_reports_raw_processed_and_gate_state() -> Result<()> {
+        use crate::audio::encoder::{OpusEncoder, OpusEncoderConfig};
+        use crate::audio::filter::noise_gate::{NoiseGate, NoiseGateConfig};
+
+        let fmt = AudioFormat::MONO_48KHZ_F32;
+
+        // High threshold blocks the tone, but metrics must still report raw and pre-gate RMS.
+        let mut blocked_pipeline = OutboundPipelineBuilder::new()
+            .capture(Box::new(ToneCapture::new(fmt, 960, 0.3)))
+            .filter(Box::new(NoiseGate::new(NoiseGateConfig {
+                open_threshold: 1.0,
+                close_threshold: 0.8,
+                hold_frames: 5,
+                ..NoiseGateConfig::default()
+            })))
+            .encoder(Box::new(OpusEncoder::new(OpusEncoderConfig::default(), fmt)?))
+            .build()?;
+        blocked_pipeline.start()?;
+        let (tick, metrics) = blocked_pipeline.tick_with_metrics()?;
+        assert!(matches!(tick, OutboundTick::Silence));
+        assert!(metrics.raw_rms > 0.15);
+        assert!(metrics.processed_rms > 0.15);
+        assert!(!metrics.gate_open);
+
+        // Low threshold passes the tone and reports gate_open == true.
+        let mut open_pipeline = OutboundPipelineBuilder::new()
+            .capture(Box::new(ToneCapture::new(fmt, 960, 0.3)))
+            .filter(Box::new(NoiseGate::new(NoiseGateConfig {
+                open_threshold: 0.01,
+                close_threshold: 0.008,
+                hold_frames: 5,
+                ..NoiseGateConfig::default()
+            })))
+            .encoder(Box::new(OpusEncoder::new(OpusEncoderConfig::default(), fmt)?))
+            .build()?;
+        open_pipeline.start()?;
+        let (tick, metrics) = open_pipeline.tick_with_metrics()?;
+        assert!(matches!(tick, OutboundTick::Audio(_)));
+        assert!(metrics.raw_rms > 0.15);
+        assert!(metrics.processed_rms > 0.15);
+        assert!(metrics.gate_open);
+        Ok(())
+    }
+
+    #[cfg(feature = "opus-codec")]
+    #[test]
+    fn accumulates_10ms_frames_into_60ms_opus_packets() -> Result<()> {
+        use crate::audio::encoder::{OpusEncoder, OpusEncoderConfig};
+
+        let fmt = AudioFormat::MONO_48KHZ_F32;
+        let enc_cfg = OpusEncoderConfig {
+            frame_size: 2880,
+            ..OpusEncoderConfig::default()
+        };
+        let mut pipeline = OutboundPipelineBuilder::new()
+            .capture(Box::new(ToneCapture::new(fmt, 480, 0.3)))
+            .encoder(Box::new(OpusEncoder::new(enc_cfg, fmt)?))
+            .build()?;
+        pipeline.start()?;
+
+        for _ in 0..5 {
+            assert!(matches!(pipeline.tick()?, OutboundTick::Buffering));
+        }
+        let OutboundTick::Audio(p0) = pipeline.tick()? else {
+            panic!("expected Audio packet on 6th 10ms frame");
+        };
+        assert_eq!(p0.frame_samples, 2880);
+        assert_eq!(p0.sequence, 0);
+
+        for _ in 0..5 {
+            assert!(matches!(pipeline.tick()?, OutboundTick::Buffering));
+        }
+        let OutboundTick::Audio(p1) = pipeline.tick()? else {
+            panic!("expected Audio packet on 12th 10ms frame");
+        };
+        assert_eq!(p1.frame_samples, 2880);
+        assert_eq!(p1.sequence, 6);
+        Ok(())
+    }
+
+    #[cfg(feature = "opus-codec")]
+    #[test]
+    fn short_speech_burst_zero_pads_terminator_for_60ms_encoder() -> Result<()> {
+        use crate::audio::encoder::{OpusEncoder, OpusEncoderConfig};
+        use crate::audio::filter::noise_gate::{NoiseGate, NoiseGateConfig};
+
+        struct PatternCapture {
+            fmt: AudioFormat,
+            frames: std::collections::VecDeque<f32>,
+            seq: u64,
+        }
+        impl AudioCapture for PatternCapture {
+            fn format(&self) -> AudioFormat {
+                self.fmt
+            }
+            fn read_frame(&mut self) -> Result<AudioFrame> {
+                let amp = self.frames.pop_front().ok_or(crate::error::Error::NotEnoughSamples)?;
+                self.seq += 1;
+                let samples = vec![amp; 480];
+                Ok(build_f32_frame(&samples, self.fmt, self.seq, false))
+            }
+            fn start(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let fmt = AudioFormat::MONO_48KHZ_F32;
+        let enc_cfg = OpusEncoderConfig {
+            frame_size: 2880,
+            ..OpusEncoderConfig::default()
+        };
+        let capture = PatternCapture {
+            fmt,
+            frames: std::collections::VecDeque::from(vec![0.4, 0.4, 0.0, 0.0]),
+            seq: 0,
+        };
+        let mut pipeline = OutboundPipelineBuilder::new()
+            .capture(Box::new(capture))
+            .filter(Box::new(NoiseGate::new(NoiseGateConfig {
+                open_threshold: 0.05,
+                close_threshold: 0.04,
+                hold_frames: 0,
+                ..NoiseGateConfig::default()
+            })))
+            .encoder(Box::new(OpusEncoder::new(enc_cfg, fmt)?))
+            .build()?;
+        pipeline.start()?;
+
+        assert!(matches!(pipeline.tick()?, OutboundTick::Buffering));
+        assert!(matches!(pipeline.tick()?, OutboundTick::Buffering));
+        let OutboundTick::Terminator(term) = pipeline.tick()? else {
+            panic!("expected Terminator on speech end");
+        };
+        assert_eq!(term.frame_samples, 2880);
+        assert!(matches!(pipeline.tick()?, OutboundTick::Silence));
         Ok(())
     }
 }

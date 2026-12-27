@@ -137,6 +137,11 @@ impl TcpTransport {
             TcpWriter { writer: write_half },
         )
     }
+
+    /// Return the remote socket address of the connected TCP peer.
+    pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.stream.get_ref().0.peer_addr().ok()
+    }
 }
 
 /// Read half of a split TCP transport.

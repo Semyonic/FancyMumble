@@ -5,6 +5,7 @@
 //! (`create_capture` / `create_playback`) that return trait objects.
 //! On desktop, cpal is used; on Android, oboe.
 
+use std::sync::Arc;
 use tauri::Emitter;
 
 use super::types::VoiceState;
@@ -66,11 +67,93 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    /// Snapshot the latest outbound (TX) audio health payload.
+    pub fn tx_audio_health(&self) -> super::types::TxAudioHealthPayload {
+        self.inner
+            .snapshot()
+            .lock()
+            .map(|s| {
+                let mut payload = s
+                    .audio
+                    .tx_health
+                    .lock()
+                    .map(|h| h.clone())
+                    .unwrap_or_default();
+                payload.voice_state = s.audio.voice_state;
+                payload
+            })
+            .unwrap_or_default()
+    }
+
+    /// Trigger an immediate TCP Ping so the server reports fresh UDP receipt stats.
+    pub async fn probe_tx_health(&self) -> Result<(), String> {
+        let handle = {
+            let session = self.inner.snapshot();
+            let state = session.lock().map_err(|e| e.to_string())?;
+            state
+                .conn
+                .client_handle
+                .clone()
+                .ok_or_else(|| "Not connected".to_string())?
+        };
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        handle
+            .send(mumble_protocol::command::SendPing { timestamp: ts })
+            .await
+            .map_err(|e| format!("Failed to send ping: {e}"))
+    }
+
     /// Emit voice-state-changed event to the frontend.
     pub(super) fn emit_voice_state(&self) {
         if let Some(app) = self.app_handle() {
             let vs = self.voice_state();
             let _ = app.emit("voice-state-changed", vs);
+        }
+    }
+
+    /// Publish a `Muted` TX health snapshot when outbound audio is stopped.
+    pub(super) fn publish_inactive_tx_health(
+        &self,
+        arc: &Arc<std::sync::Mutex<super::SharedState>>,
+        voice_state: VoiceState,
+    ) {
+        let (app, payload) = {
+            let Ok(state) = arc.lock() else {
+                return;
+            };
+            let payload = if let Ok(mut health) = state.audio.tx_health.lock() {
+                *health = super::types::TxAudioHealthPayload {
+                    status: super::types::TxHealthStatus::Muted,
+                    voice_state,
+                    backend: crate::audio::backend_name().to_string(),
+                    input_device: state.audio.settings.selected_device.clone(),
+                    noise_gate_enabled: state.audio.settings.noise_suppression
+                        && !state.audio.settings.push_to_talk,
+                    vad_threshold: state.audio.settings.vad_threshold,
+                    server_muted: state
+                        .audio
+                        .server_muted
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    server_suppressed: state
+                        .audio
+                        .server_suppressed
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    ..Default::default()
+                };
+                health.clone()
+            } else {
+                super::types::TxAudioHealthPayload {
+                    voice_state,
+                    ..Default::default()
+                }
+            };
+            (state.conn.tauri_app_handle.clone(), payload)
+        };
+        if let Some(app) = app {
+            let _ = app.emit("tx-audio-health", payload);
         }
     }
 
@@ -106,7 +189,10 @@ mod voice_pipeline {
     use tauri::Emitter;
     use tracing::info;
 
-    use mumble_protocol::audio::encoder::{OpusEncoder, OpusEncoderConfig};
+    use mumble_protocol::audio::encoder::{
+        OpusApplication, OpusEncoder, OpusEncoderConfig, MAX_OPUS_PACKET_TARGET_BYTES,
+        VOIP_BITRATE_THRESHOLD_BPS,
+    };
     use mumble_protocol::audio::filter::automatic_gain::{AgcConfig, AutomaticGainControl};
     use mumble_protocol::audio::filter::denoiser::{DenoiserConfig, SpectralDenoiser};
     use mumble_protocol::audio::filter::noise_gate::{NoiseGate, NoiseGateConfig};
@@ -153,6 +239,7 @@ mod voice_pipeline {
                 speaker_buffers,
                 speaker_volumes,
             )?;
+            mixing_playback.set_observed_packet_samples(mixer.observed_packet_samples());
             mixing_playback
                 .start()
                 .map_err(|e| format!("Playback start: {e}"))?;
@@ -164,6 +251,7 @@ mod voice_pipeline {
                 state.audio.mixing_playback = Some(mixing_playback);
                 state.audio.input_volume_handle = Some(input_vol);
                 state.audio.output_volume_handle = Some(output_vol);
+                state.audio.playback_restarts.store(0, std::sync::atomic::Ordering::Relaxed);
             }
 
             // Outbound: capture -> filters -> encoder -> network.
@@ -174,6 +262,7 @@ mod voice_pipeline {
                 let mut state = __session.lock().map_err(|e| e.to_string())?;
                 state.audio.voice_state = VoiceState::Active;
             }
+            self.spawn_inbound_watchdog();
 
             info!("enable_voice: pipelines started, sending unmute");
 
@@ -229,6 +318,9 @@ mod voice_pipeline {
                 if let Some(handle) = state.audio.outbound_task_handle.take() {
                     handle.abort();
                 }
+                if let Some(handle) = state.audio.inbound_watchdog_handle.take() {
+                    handle.abort();
+                }
                 if let Some(handle) = state.audio.mic_test_handle.take() {
                     handle.abort();
                 }
@@ -259,15 +351,18 @@ mod voice_pipeline {
             for (session, app) in stopped_sessions {
                 let _ = app.emit("user-talking", (session, false));
             }
+            self.publish_inactive_tx_health(arc, VoiceState::Inactive);
         }
 
         /// Stop only the outbound (mic capture) pipeline.
         fn stop_outbound(&self) {
-            if let Ok(mut state) = self.inner.snapshot().lock() {
+            let arc = self.inner.snapshot();
+            if let Ok(mut state) = arc.lock() {
                 if let Some(handle) = state.audio.outbound_task_handle.take() {
                     handle.abort();
                 }
             }
+            self.publish_inactive_tx_health(&arc, VoiceState::Muted);
         }
 
         /// Restart the outbound pipeline with the current audio settings.
@@ -293,8 +388,11 @@ mod voice_pipeline {
         pub fn restart_inbound(&self) -> Result<(), String> {
             info!("restart_inbound: restarting playback pipeline with new settings");
 
-            // Stop the old inbound pipeline.
+            // Stop the old inbound pipeline and watchdog.
             if let Ok(mut state) = self.inner.snapshot().lock() {
+                if let Some(handle) = state.audio.inbound_watchdog_handle.take() {
+                    handle.abort();
+                }
                 if let Some(mut playback) = state.audio.mixing_playback.take() {
                     let _ = playback.stop();
                 }
@@ -324,17 +422,32 @@ mod voice_pipeline {
                 speaker_buffers,
                 speaker_volumes,
             )?;
+            mixing_playback.set_observed_packet_samples(mixer.observed_packet_samples());
             mixing_playback
                 .start()
                 .map_err(|e| format!("Playback start: {e}"))?;
 
-            let __session = self.inner.snapshot();
-
-            let mut state = __session.lock().map_err(|e| e.to_string())?;
-            state.audio.mixer = Some(mixer);
-            state.audio.mixing_playback = Some(mixing_playback);
-            state.audio.output_volume_handle = Some(output_vol);
+            {
+                let __session = self.inner.snapshot();
+                let mut state = __session.lock().map_err(|e| e.to_string())?;
+                state.audio.mixer = Some(mixer);
+                state.audio.mixing_playback = Some(mixing_playback);
+                state.audio.output_volume_handle = Some(output_vol);
+            }
+            self.spawn_inbound_watchdog();
             Ok(())
+        }
+
+        fn spawn_inbound_watchdog(&self) {
+            let session = self.inner.snapshot();
+            let handle = tokio::spawn(async move {
+                super::super::audio_tasks::inbound_playback_watchdog(session).await;
+            });
+            if let Ok(mut state) = self.inner.snapshot().lock() {
+                if let Some(prev) = state.audio.inbound_watchdog_handle.replace(handle) {
+                    prev.abort();
+                }
+            }
         }
 
         /// Create and start a fresh outbound audio pipeline (mic -> encoder -> network).
@@ -344,77 +457,47 @@ mod voice_pipeline {
             client_handle: &Option<ClientHandle>,
         ) -> Result<(), String> {
             // Re-use existing input volume handle or create a new one.
-            let (input_vol, app, own_session, max_bandwidth) = {
+            let (input_vol, app, own_session, max_bandwidth, server_muted, server_suppressed, tx_health, playback_restarts) = {
                 let __session = self.inner.snapshot();
-                let state = __session.lock().map_err(|e| e.to_string())?;
+                let mut state = __session.lock().map_err(|e| e.to_string())?;
+                if let Some(prev) = state.audio.outbound_task_handle.take() {
+                    prev.abort();
+                }
                 (
                     state.audio.input_volume_handle.clone(),
                     state.conn.tauri_app_handle.clone(),
                     state.conn.own_session,
                     state.server.max_bandwidth,
+                    state.audio.server_muted.clone(),
+                    state.audio.server_suppressed.clone(),
+                    state.audio.tx_health.clone(),
+                    state.audio.playback_restarts.clone(),
                 )
             };
-            let input_vol =
-                input_vol.unwrap_or_else(|| Arc::new(AtomicU32::new(audio_settings.input_volume.to_bits())));
+            let input_vol = input_vol
+                .unwrap_or_else(|| Arc::new(AtomicU32::new(audio_settings.input_volume.to_bits())));
 
-            let (bitrate_bps, frame_size_ms) = adjust_to_server_bandwidth(
-                audio_settings.bitrate_bps,
-                audio_settings.frame_size_ms,
-                max_bandwidth,
-            );
-            if (bitrate_bps, frame_size_ms)
-                != (audio_settings.bitrate_bps, audio_settings.frame_size_ms)
-            {
-                info!(
-                    "outbound audio clamped to server bandwidth limit {:?} bps: \
-                     {} bps @ {} ms (configured: {} bps @ {} ms)",
-                    max_bandwidth,
-                    bitrate_bps,
-                    frame_size_ms,
-                    audio_settings.bitrate_bps,
-                    audio_settings.frame_size_ms,
-                );
-            }
-            let frame_size_samples = AudioSettings::frame_ms_to_samples(frame_size_ms);
-
-            let capture = PlatformAudioFactory::create_capture(
-                audio_settings.selected_device.as_deref(),
-                frame_size_samples,
-                input_vol.clone(),
-            )?;
-
-            let encoder_config = OpusEncoderConfig {
-                bitrate: bitrate_bps,
-                frame_size: frame_size_samples,
-                ..OpusEncoderConfig::default()
-            };
-            let encoder = OpusEncoder::new(encoder_config, AudioFormat::MONO_48KHZ_F32)
-                .map_err(|e| format!("Encoder init: {e}"))?;
-
-            let outbound_filters = build_outbound_filters(audio_settings);
-
-            info!(
-                "start_outbound_pipeline: filters={}, noise_suppression={}, threshold={:.5}",
-                outbound_filters.len(),
-                audio_settings.noise_suppression,
-                audio_settings.vad_threshold,
-            );
-
-            let outbound = OutboundPipeline::new(
-                capture,
-                outbound_filters,
-                Box::new(encoder),
-            );
+            let outbound = build_outbound_pipeline(audio_settings, input_vol.clone(), max_bandwidth)?;
             // capture.start() is deferred to outbound_audio_loop so the
             // cpal stream only begins producing samples once the encoding
             // loop is ready to consume them, avoiding buffer overflow on
             // startup.
 
             let outbound_handle = if let Some(ref client) = client_handle {
-                let client = client.clone();
-                let app = app.clone();
+                let loop_ctx = super::super::audio_tasks::OutboundLoopContext {
+                    handle: client.clone(),
+                    app: app.clone(),
+                    own_session,
+                    audio_settings: audio_settings.clone(),
+                    input_vol: input_vol.clone(),
+                    max_bandwidth,
+                    server_muted,
+                    server_suppressed,
+                    tx_health,
+                    playback_restarts,
+                };
                 Some(tokio::spawn(async move {
-                    outbound_audio_loop(outbound, client, app, own_session).await;
+                    outbound_audio_loop(outbound, loop_ctx).await;
                 }))
             } else {
                 None
@@ -458,6 +541,7 @@ mod voice_pipeline {
                 speaker_buffers,
                 speaker_volumes,
             )?;
+            mixing_playback.set_observed_packet_samples(mixer.observed_packet_samples());
             mixing_playback
                 .start()
                 .map_err(|e| format!("Playback start: {e}"))?;
@@ -469,7 +553,9 @@ mod voice_pipeline {
                 state.audio.mixer = Some(mixer);
                 state.audio.mixing_playback = Some(mixing_playback);
                 state.audio.output_volume_handle = Some(output_vol);
+                state.audio.playback_restarts.store(0, std::sync::atomic::Ordering::Relaxed);
             }
+            self.spawn_inbound_watchdog();
 
             info!("enable_voice_muted: inbound started, sending undeafen");
 
@@ -485,6 +571,7 @@ mod voice_pipeline {
             }
 
             self.emit_voice_state();
+            self.publish_inactive_tx_health(&self.inner.snapshot(), VoiceState::Muted);
             Ok(())
         }
 
@@ -670,7 +757,7 @@ mod voice_pipeline {
 
             // Same AGC config as the voice pipeline so the calibrator
             // measures the post-gain signal the noise gate will see.
-            let agc_filter = build_agc_filter(&audio_settings);
+            let agc_filter = build_agc_filter(&audio_settings, 20);
 
             let app = self.app_handle().ok_or("No app handle")?;
             let auto_sensitivity = audio_settings.auto_input_sensitivity;
@@ -721,10 +808,10 @@ mod voice_pipeline {
 
             let capture = PlatformAudioFactory::create_capture(
                 audio_settings.selected_device.as_deref(),
-                960,
+                480,
                 input_vol,
             )?;
-            let filters = build_outbound_filters(&audio_settings);
+            let filters = build_outbound_filters(&audio_settings, 10);
             let (playback, speaker_buffers) = super::super::voice_replay::make_voice_replay_playback(
                 &audio_settings,
                 output_vol,
@@ -836,7 +923,7 @@ mod voice_pipeline {
             )?;
             capture.start().map_err(|e| format!("Calibration capture start: {e}"))?;
 
-            let mut agc_filter = build_agc_filter(&audio_settings);
+            let mut agc_filter = build_agc_filter(&audio_settings, 20);
 
             let mut calibrator = Calibrator::new(AUTO_CALIBRATION_WINDOW);
             let mut interval = tokio::time::interval(Duration::from_millis(33));
@@ -903,63 +990,212 @@ mod voice_pipeline {
         }
     }
 
-    /// Clamp the configured encoder settings to the server's per-user
-    /// bandwidth budget (`ServerSync.max_bandwidth`), mirroring the
-    /// official client's `AudioInput::adjustBandwidth`.
-    ///
-    /// The budget covers the full network cost: Opus payload plus
-    /// per-packet IP/UDP/OCB2/header overhead.  Servers *silently drop*
-    /// voice packets from clients that exceed it (legacy servers default
-    /// to 72 kbit/s), so sending more only causes bursts of lost audio.
-    /// Keeps the configured packet duration when a reduced bitrate still
-    /// fits; otherwise falls back to longer packets to shrink the
-    /// per-packet overhead before giving up quality entirely.
-    fn adjust_to_server_bandwidth(
+    /// Recover the inbound playback stream without resetting `AudioMixer`
+    /// or per-speaker Opus decoders.
+    pub(in crate::state) fn recover_inbound_playback(
+        session: &Arc<std::sync::Mutex<crate::state::SharedState>>,
+    ) -> Result<(), String> {
+        let (selected_output, output_vol, speaker_buffers, speaker_volumes, observed_pkt) = {
+            let mut state = session.lock().map_err(|e| e.to_string())?;
+            if state.audio.voice_state == VoiceState::Inactive {
+                return Ok(());
+            }
+            let Some(ref mixer) = state.audio.mixer else {
+                return Ok(());
+            };
+            let buffers = mixer.buffers();
+            let observed = mixer.observed_packet_samples();
+            let output_vol = state
+                .audio
+                .output_volume_handle
+                .clone()
+                .unwrap_or_else(|| Arc::new(AtomicU32::new(state.audio.settings.output_volume.to_bits())));
+            let speaker_volumes = state.audio.speaker_volumes.clone();
+            let selected_output = state.audio.settings.selected_output_device.clone();
+            if let Some(mut old_pb) = state.audio.mixing_playback.take() {
+                let _ = old_pb.stop();
+            }
+            (selected_output, output_vol, buffers, speaker_volumes, observed)
+        };
+
+        let mut fresh_pb = PlatformAudioFactory::create_mixing_playback(
+            selected_output.as_deref(),
+            output_vol,
+            speaker_buffers,
+            speaker_volumes,
+        )?;
+        fresh_pb.set_observed_packet_samples(observed_pkt);
+        fresh_pb
+            .start()
+            .map_err(|e| format!("Playback recovery start: {e}"))?;
+
+        let mut state = session.lock().map_err(|e| e.to_string())?;
+        if state.audio.voice_state == VoiceState::Inactive {
+            let _ = fresh_pb.stop();
+            return Ok(());
+        }
+        state.audio.mixing_playback = Some(fresh_pb);
+        let _ = state
+            .audio
+            .playback_restarts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct EffectiveCompression {
+        bitrate_bps: i32,
+        frame_size_ms: u32,
+        use_cbr: bool,
+        capped_by_server_bandwidth: bool,
+        capped_by_packet_size: bool,
+    }
+
+    /// Compute the effective Opus bitrate, packet duration, and VBR/CBR mode
+    /// bounded by both the server's `max_bandwidth` and Mumble's 1024-byte
+    /// UDP/UDPTunnel packet limit.
+    fn compute_effective_compression(
         bitrate_bps: i32,
         frame_size_ms: u32,
         max_bandwidth: Option<u32>,
-    ) -> (i32, u32) {
-        /// Quality floor below which longer packets beat lower bitrate.
+    ) -> EffectiveCompression {
         const MIN_BITRATE: i32 = 8_000;
-        /// Valid Opus packet durations in ms, shortest first.
         const FRAME_STEPS: [u32; 4] = [10, 20, 40, 60];
-        /// Per-packet overhead: IP (20) + UDP (8) + OCB2 tag (4) +
-        /// audio header byte and sequence/length varints (~6).
-        const OVERHEAD_BYTES: i32 = 20 + 8 + 4 + 6;
-
-        let Some(max_bw) = max_bandwidth else {
-            return (bitrate_bps, frame_size_ms);
-        };
-        let max_bw = max_bw as i32;
+        const OVERHEAD_BYTES: i32 = 40;
 
         let mut frame_ms = if FRAME_STEPS.contains(&frame_size_ms) {
             frame_size_ms
         } else {
             20
         };
-        loop {
-            let packets_per_sec = 1000_u32.div_ceil(frame_ms) as i32;
-            let allowed_bitrate = max_bw - packets_per_sec * OVERHEAD_BYTES * 8;
-            if bitrate_bps <= allowed_bitrate {
-                return (bitrate_bps, frame_ms);
-            }
-            if allowed_bitrate >= MIN_BITRATE {
-                return (allowed_bitrate, frame_ms);
-            }
-            match FRAME_STEPS.iter().find(|&&f| f > frame_ms) {
-                Some(&next) => frame_ms = next,
-                None => return (MIN_BITRATE, frame_ms),
+        let mut out_bitrate = bitrate_bps.max(MIN_BITRATE);
+        let mut capped_by_server_bandwidth = false;
+
+        if let Some(max_bw) = max_bandwidth {
+            let max_bw = max_bw as i32;
+            let effective_max_bw = max_bw - max_bw / 20;
+            loop {
+                let packets_per_sec = 1000_u32.div_ceil(frame_ms) as i32;
+                let allowed_bitrate = effective_max_bw - packets_per_sec * OVERHEAD_BYTES * 8;
+                if out_bitrate <= allowed_bitrate {
+                    break;
+                }
+                if allowed_bitrate >= MIN_BITRATE {
+                    out_bitrate = allowed_bitrate;
+                    capped_by_server_bandwidth = true;
+                    break;
+                }
+                match FRAME_STEPS.iter().find(|&&f| f > frame_ms) {
+                    Some(&next) => {
+                        frame_ms = next;
+                        capped_by_server_bandwidth = true;
+                    }
+                    None => {
+                        out_bitrate = MIN_BITRATE;
+                        capped_by_server_bandwidth = true;
+                        break;
+                    }
+                }
             }
         }
+
+        let packet_max_bps = (MAX_OPUS_PACKET_TARGET_BYTES as i32 * 8 * 1000) / frame_ms as i32;
+        let mut capped_by_packet_size = false;
+        if out_bitrate > packet_max_bps {
+            out_bitrate = packet_max_bps;
+            capped_by_packet_size = true;
+        }
+
+        EffectiveCompression {
+            bitrate_bps: out_bitrate,
+            frame_size_ms: frame_ms,
+            use_cbr: capped_by_server_bandwidth || capped_by_packet_size,
+            capped_by_server_bandwidth,
+            capped_by_packet_size,
+        }
+    }
+
+    /// Build a fresh [`OutboundPipeline`] from audio settings and live volume handle.
+    pub(in crate::state) fn build_outbound_pipeline(
+        audio_settings: &AudioSettings,
+        input_vol: Arc<AtomicU32>,
+        max_bandwidth: Option<u32>,
+    ) -> Result<OutboundPipeline, String> {
+        /// Always capture and run DSP filters (AGC, denoiser, noise gate) on
+        /// fixed 10 ms (480-sample) frames so 40/60 ms packets never distort DSP.
+        const DSP_FRAME_SAMPLES: usize = 480;
+        const DSP_FRAME_MS: u32 = 10;
+
+        let eff = compute_effective_compression(
+            audio_settings.bitrate_bps,
+            audio_settings.frame_size_ms,
+            max_bandwidth,
+        );
+        if eff.capped_by_server_bandwidth || eff.capped_by_packet_size {
+            info!(
+                "outbound compression adjusted (server_bw={:?}, pkt_cap={}): \
+                 {} bps @ {} ms CBR={} (configured: {} bps @ {} ms)",
+                max_bandwidth,
+                eff.capped_by_packet_size,
+                eff.bitrate_bps,
+                eff.frame_size_ms,
+                eff.use_cbr,
+                audio_settings.bitrate_bps,
+                audio_settings.frame_size_ms,
+            );
+        }
+        let packet_samples = AudioSettings::frame_ms_to_samples(eff.frame_size_ms);
+
+        let capture = PlatformAudioFactory::create_capture(
+            audio_settings.selected_device.as_deref(),
+            DSP_FRAME_SAMPLES,
+            input_vol,
+        )?;
+
+        let application = if cfg!(target_os = "android") || eff.bitrate_bps < VOIP_BITRATE_THRESHOLD_BPS {
+            OpusApplication::Voip
+        } else {
+            OpusApplication::Audio
+        };
+        let encoder_config = OpusEncoderConfig {
+            bitrate: eff.bitrate_bps,
+            frame_size: packet_samples,
+            application,
+            vbr: !eff.use_cbr,
+            vbr_constraint: true,
+            ..OpusEncoderConfig::default()
+        };
+        let encoder = OpusEncoder::new(encoder_config, AudioFormat::MONO_48KHZ_F32)
+            .map_err(|e| format!("Encoder init: {e}"))?;
+
+        let outbound_filters = build_outbound_filters(audio_settings, DSP_FRAME_MS);
+
+        info!(
+            "start_outbound_pipeline: filters={}, noise_suppression={}, threshold={:.5}, \
+             dsp_ms={}, pkt_ms={}, bitrate={}, cbr={}",
+            outbound_filters.len(),
+            audio_settings.noise_suppression,
+            audio_settings.vad_threshold,
+            DSP_FRAME_MS,
+            eff.frame_size_ms,
+            eff.bitrate_bps,
+            eff.use_cbr,
+        );
+
+        Ok(OutboundPipeline::new(
+            capture,
+            outbound_filters,
+            Box::new(encoder),
+        ))
     }
 
     /// Build the full outbound filter chain used by the live voice
     /// pipeline.  Shared by `start_outbound_pipeline` and the voice
     /// replay task so users hear *exactly* what is sent over the wire,
     /// gating, denoising, AGC and all.
-    pub(super) fn build_outbound_filters(settings: &AudioSettings) -> FilterChain {
+    pub(super) fn build_outbound_filters(settings: &AudioSettings, dsp_frame_ms: u32) -> FilterChain {
         let mut filters = FilterChain::new();
-        if let Some(agc) = build_agc_filter(settings) {
+        if let Some(agc) = build_agc_filter(settings, dsp_frame_ms) {
             filters.push(Box::new(agc));
         }
         if settings.noise_suppression {
@@ -969,10 +1205,11 @@ mod voice_pipeline {
                 ..DenoiserConfig::default()
             };
             filters.push(Box::new(SpectralDenoiser::new(denoiser_config)));
+            let hold_scale = 20 / dsp_frame_ms.max(1);
             filters.push(Box::new(NoiseGate::new(NoiseGateConfig {
                 open_threshold: settings.vad_threshold,
                 close_threshold: settings.vad_threshold * settings.noise_gate_close_ratio,
-                hold_frames: settings.hold_frames,
+                hold_frames: settings.hold_frames.saturating_mul(hold_scale.max(1)),
                 ..NoiseGateConfig::default()
             })));
         }
@@ -982,19 +1219,28 @@ mod voice_pipeline {
     /// Build the AGC filter used by the calibration paths.  Mirrors
     /// the configuration applied by `start_outbound_pipeline` so the
     /// calibrator sees the same post-gain signal the noise gate will.
-    fn build_agc_filter(settings: &AudioSettings) -> Option<AutomaticGainControl> {
+    fn build_agc_filter(settings: &AudioSettings, dsp_frame_ms: u32) -> Option<AutomaticGainControl> {
         if !settings.auto_gain {
             return None;
         }
         let max_gain_linear = 10.0_f32.powf(settings.max_gain_db / 20.0);
+        let (attack, release) = if dsp_frame_ms <= 10 {
+            (0.08, 0.025)
+        } else {
+            (0.15, 0.05)
+        };
         #[cfg(target_os = "android")]
         let agc_config = AgcConfig {
             max_gain: max_gain_linear.min(2.0),
+            attack,
+            release,
             ..AgcConfig::default()
         };
         #[cfg(not(target_os = "android"))]
         let agc_config = AgcConfig {
             max_gain: max_gain_linear,
+            attack,
+            release,
             ..AgcConfig::default()
         };
         Some(AutomaticGainControl::new(agc_config))
@@ -1011,45 +1257,64 @@ mod voice_pipeline {
 
         #[test]
         fn bandwidth_unknown_keeps_settings() {
-            assert_eq!(
-                adjust_to_server_bandwidth(128_000, 10, None),
-                (128_000, 10)
-            );
+            let eff = compute_effective_compression(128_000, 10, None);
+            assert_eq!(eff.bitrate_bps, 128_000);
+            assert_eq!(eff.frame_size_ms, 10);
+            assert!(!eff.use_cbr);
         }
 
         #[test]
         fn bandwidth_generous_budget_keeps_settings() {
-            // Mumble 1.5+ default budget of 558 kbit/s fits everything.
-            assert_eq!(
-                adjust_to_server_bandwidth(128_000, 10, Some(558_000)),
-                (128_000, 10)
-            );
+            let eff = compute_effective_compression(128_000, 10, Some(558_000));
+            assert_eq!(eff.bitrate_bps, 128_000);
+            assert_eq!(eff.frame_size_ms, 10);
+            assert!(!eff.use_cbr);
         }
 
         #[test]
-        fn bandwidth_legacy_default_clamps_bitrate() {
-            // Legacy 72 kbit/s budget at 10 ms packets: 100 packets/s
-            // of 38-byte overhead leaves 41.6 kbit/s for Opus.
-            let (bitrate, frame_ms) = adjust_to_server_bandwidth(128_000, 10, Some(72_000));
-            assert_eq!(frame_ms, 10, "frame size kept when clamped bitrate fits");
-            assert!((8_000..=41_600).contains(&bitrate), "got {bitrate}");
-            // The result must actually fit the budget.
-            assert!(bitrate + 100 * 38 * 8 <= 72_000);
+        fn bandwidth_legacy_default_clamps_bitrate_with_cbr() {
+            // 72 kbit/s * 0.95 = 68.4 kbit/s; 100 pkt/s * 40B * 8 = 32 kbit/s -> 36.4 kbit/s.
+            let eff = compute_effective_compression(128_000, 10, Some(72_000));
+            assert_eq!(eff.frame_size_ms, 10);
+            assert!((8_000..=36_400).contains(&eff.bitrate_bps), "got {}", eff.bitrate_bps);
+            assert!(eff.bitrate_bps + 100 * 40 * 8 <= 72_000);
+            assert!(eff.capped_by_server_bandwidth);
+            assert!(eff.use_cbr);
         }
 
         #[test]
         fn bandwidth_tight_budget_grows_frame_size() {
-            // 16 kbit/s leaves no room at 10/20 ms, so packets get longer.
-            let (bitrate, frame_ms) = adjust_to_server_bandwidth(72_000, 10, Some(16_000));
-            assert!(frame_ms > 20, "expected longer packets, got {frame_ms} ms");
-            assert!(bitrate >= 8_000);
+            let eff = compute_effective_compression(72_000, 10, Some(16_000));
+            assert!(eff.frame_size_ms > 20, "expected longer packets, got {} ms", eff.frame_size_ms);
+            assert!(eff.bitrate_bps >= 8_000);
+            assert!(eff.use_cbr);
         }
 
         #[test]
         fn bandwidth_absurd_budget_floors_at_min_bitrate() {
-            let (bitrate, frame_ms) = adjust_to_server_bandwidth(72_000, 20, Some(1_000));
-            assert_eq!(bitrate, 8_000);
-            assert_eq!(frame_ms, 60);
+            let eff = compute_effective_compression(72_000, 20, Some(1_000));
+            assert_eq!(eff.bitrate_bps, 8_000);
+            assert_eq!(eff.frame_size_ms, 60);
+            assert!(eff.use_cbr);
+        }
+
+        #[test]
+        fn high_bitrate_40ms_and_60ms_cap_to_udp_packet_limit() {
+            let eff40 = compute_effective_compression(320_000, 40, Some(558_000));
+            assert_eq!(eff40.frame_size_ms, 40);
+            assert!(eff40.bitrate_bps <= 184_000, "got {}", eff40.bitrate_bps);
+            assert!(eff40.capped_by_packet_size);
+            assert!(eff40.use_cbr);
+
+            let eff60 = compute_effective_compression(320_000, 60, Some(558_000));
+            assert_eq!(eff60.frame_size_ms, 60);
+            assert!(eff60.bitrate_bps <= 122_666, "got {}", eff60.bitrate_bps);
+            assert!(eff60.capped_by_packet_size);
+            assert!(eff60.use_cbr);
+
+            let ok60 = compute_effective_compression(72_000, 60, Some(558_000));
+            assert_eq!(ok60.bitrate_bps, 72_000);
+            assert!(!ok60.use_cbr);
         }
 
         #[test]
@@ -1107,3 +1372,5 @@ mod voice_pipeline {
         }
     }
 }
+
+pub(super) use voice_pipeline::{build_outbound_pipeline, recover_inbound_playback};

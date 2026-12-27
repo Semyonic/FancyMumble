@@ -164,6 +164,29 @@ pub(crate) fn get_voice_state(state: tauri::State<'_, AppState>) -> VoiceState {
     state.voice_state()
 }
 
+/// Get the latest outbound (TX) audio health snapshot.
+#[tauri::command]
+pub(crate) fn get_tx_audio_health(
+    state: tauri::State<'_, AppState>,
+) -> state::types::TxAudioHealthPayload {
+    state.tx_audio_health()
+}
+
+/// Restart the outbound microphone capture pipeline while voice is active.
+#[tauri::command]
+pub(crate) fn restart_outbound_audio(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    if state.voice_state() != VoiceState::Active {
+        return Err("Voice is not active".into());
+    }
+    state.restart_outbound()
+}
+
+/// Trigger an immediate TCP Ping to refresh server UDP receipt statistics.
+#[tauri::command]
+pub(crate) async fn probe_tx_health(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.probe_tx_health().await
+}
+
 /// Enable voice calling for the current channel.
 /// Sends unmute/undeaf to the server.
 #[tauri::command]

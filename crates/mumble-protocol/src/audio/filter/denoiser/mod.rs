@@ -214,8 +214,18 @@ impl AudioFilter for SpectralDenoiser {
         {
             return Ok(());
         }
+        for s in frame.as_f32_samples_mut() {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
         let attenuation = self.config.attenuation.clamp(0.0, 1.0);
         self.backend.process(frame.as_f32_samples_mut(), attenuation);
+        for s in frame.as_f32_samples_mut() {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
         Ok(())
     }
 

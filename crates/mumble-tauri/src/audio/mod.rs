@@ -70,6 +70,22 @@ pub fn is_rodio_backend() -> bool {
     true
 }
 
+/// Active audio backend name for diagnostics (`"rodio"`, `"cpal"`, or `"oboe"`).
+pub fn backend_name() -> &'static str {
+    #[cfg(not(target_os = "android"))]
+    {
+        if is_rodio_backend() {
+            "rodio"
+        } else {
+            "cpal"
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        "oboe"
+    }
+}
+
 // -- Traits ----------------------------------------------------------
 
 /// Abstract factory for creating platform-specific audio devices.
@@ -109,6 +125,102 @@ pub trait MixingPlayback: Send + 'static {
     fn start(&mut self) -> Result<()>;
     /// Stop the output stream.
     fn stop(&mut self) -> Result<()>;
+    /// Last stream error reported by the OS audio backend, if any.
+    fn stream_error(&self) -> Option<String> {
+        None
+    }
+    /// Monotonically increasing heartbeat counter incremented from the
+    /// audio output callback while the stream is alive.
+    fn callback_ticks(&self) -> u64 {
+        0
+    }
+    /// Display name of the output device currently opened by this stream.
+    fn opened_device_name(&self) -> Option<String> {
+        None
+    }
+    /// Attach a shared atomic hint of the remote sender's packet duration
+    /// (mono samples at 48 kHz, 480..=2880) so playback sizes its jitter
+    /// pre-buffer dynamically for 10/20/40/60 ms packets.
+    fn set_observed_packet_samples(&mut self, _packet_samples: Arc<std::sync::atomic::AtomicUsize>) {}
+}
+
+/// Compute adaptive `(pre_buffer_samples, max_prime_wait_samples)` targets
+/// for desktop mixing playback from the observed remote packet duration.
+///
+/// Larger packet durations (40 ms, 60 ms) need at least two packets or one
+/// packet + 20 ms jitter headroom before starting playback; otherwise every
+/// packet boundary triggers an underrun fade-out and choppy distortion.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn adaptive_prebuffer_targets(packet_samples: usize) -> (usize, usize) {
+    let pkt = packet_samples.clamp(480, 2880);
+    let pre_buffer = (pkt + 960).clamp(1920, 5760);
+    let prime_timeout = (pkt + 1920).clamp(2880, 5760);
+    (pre_buffer, prime_timeout)
+}
+
+/// Query the OS default input device name on desktop.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn default_input_device_name() -> Option<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    cpal::default_host()
+        .default_input_device()
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
+}
+
+/// Query the OS default output device name on desktop.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn default_output_device_name() -> Option<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
+}
+
+/// Streaming linear mono resampler used when an input device does not
+/// open at 48 kHz (e.g. 16 kHz Bluetooth HFP or 44.1 kHz USB mics).
+#[cfg(not(target_os = "android"))]
+pub(crate) struct MonoResampler {
+    src_rate: u32,
+    dst_rate: u32,
+    step: f64,
+    phase: f64,
+    prev: f32,
+    has_prev: bool,
+}
+
+#[cfg(not(target_os = "android"))]
+impl MonoResampler {
+    pub fn new(src_rate: u32, dst_rate: u32) -> Self {
+        let src = src_rate.max(1);
+        let dst = dst_rate.max(1);
+        Self {
+            src_rate: src,
+            dst_rate: dst,
+            step: src as f64 / dst as f64,
+            phase: 0.0,
+            prev: 0.0,
+            has_prev: false,
+        }
+    }
+
+    pub fn push(&mut self, sample: f32, out: &mut impl FnMut(f32)) {
+        if self.src_rate == self.dst_rate {
+            out(sample);
+            return;
+        }
+        if !self.has_prev {
+            self.prev = sample;
+            self.has_prev = true;
+            return;
+        }
+        while self.phase < 1.0 {
+            let t = self.phase as f32;
+            out(self.prev + (sample - self.prev) * t);
+            self.phase += self.step;
+        }
+        self.phase -= 1.0;
+        self.prev = sample;
+    }
 }
 
 // -- Platform factory ------------------------------------------------
@@ -210,5 +322,47 @@ mod tests {
                 "asymmetric: soft_clip({v})={pos}, soft_clip({})={neg}", -v
             );
         }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mono_resampler_passthrough_and_rate_conversion() {
+        let mut passthrough = MonoResampler::new(48_000, 48_000);
+        let mut out_pt = Vec::new();
+        for i in 0..480 {
+            passthrough.push(i as f32, &mut |s| out_pt.push(s));
+        }
+        assert_eq!(out_pt.len(), 480);
+        assert_eq!(out_pt[10], 10.0);
+
+        let mut up_16k = MonoResampler::new(16_000, 48_000);
+        let mut out_16k = Vec::new();
+        for i in 0..160 {
+            up_16k.push((i as f32 * 0.05).sin(), &mut |s| out_16k.push(s));
+        }
+        assert!((475..=482).contains(&out_16k.len()), "got {}", out_16k.len());
+
+        let mut up_44k = MonoResampler::new(44_100, 48_000);
+        let mut out_44k = Vec::new();
+        for i in 0..441 {
+            up_44k.push((i as f32 * 0.05).sin(), &mut |s| out_44k.push(s));
+        }
+        assert!((476..=482).contains(&out_44k.len()), "got {}", out_44k.len());
+
+        let mut down_96k = MonoResampler::new(96_000, 48_000);
+        let mut out_96k = Vec::new();
+        for i in 0..960 {
+            down_96k.push((i as f32 * 0.05).sin(), &mut |s| out_96k.push(s));
+        }
+        assert!((478..=482).contains(&out_96k.len()), "got {}", out_96k.len());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn adaptive_prebuffer_scales_with_packet_duration() {
+        assert_eq!(adaptive_prebuffer_targets(480), (1920, 2880));
+        assert_eq!(adaptive_prebuffer_targets(960), (1920, 2880));
+        assert_eq!(adaptive_prebuffer_targets(1920), (2880, 3840));
+        assert_eq!(adaptive_prebuffer_targets(2880), (3840, 4800));
     }
 }

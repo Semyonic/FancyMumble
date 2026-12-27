@@ -98,7 +98,18 @@ impl AudioFilter for AutomaticGainControl {
 
     fn process(&mut self, frame: &mut AudioFrame) -> Result<()> {
         let samples = frame.as_f32_samples_mut();
+        if !self.current_gain.is_finite() {
+            self.current_gain = 1.0;
+        }
         let level = Self::rms(samples);
+        if !level.is_finite() {
+            for s in samples.iter_mut() {
+                if !s.is_finite() {
+                    *s = 0.0;
+                }
+            }
+            return Ok(());
+        }
 
         let start_gain = self.current_gain;
 
@@ -282,6 +293,23 @@ mod tests {
             (gain_after - gain_before).abs() < 0.01,
             "Gain should be frozen below gate threshold: before={gain_before}, after={gain_after}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn non_finite_input_does_not_poison_agc() -> Result<()> {
+        let mut agc = AutomaticGainControl::new(AgcConfig::default());
+        let mut poisoned = make_frame(&vec![f32::NAN; 480]);
+        agc.process(&mut poisoned)?;
+        assert!(poisoned.as_f32_samples().iter().all(|s| s.is_finite()));
+        assert!(agc.current_gain.is_finite());
+
+        let valid: Vec<f32> = (0..480).map(|i| (i as f32 * 0.05).sin() * 0.1).collect();
+        let mut next_frame = make_frame(&valid);
+        agc.process(&mut next_frame)?;
+        let out = next_frame.as_f32_samples();
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(out.iter().any(|&s| s.abs() > 0.01));
         Ok(())
     }
 }

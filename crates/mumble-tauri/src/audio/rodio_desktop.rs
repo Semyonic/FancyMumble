@@ -7,9 +7,9 @@
 
 use std::collections::VecDeque;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, SyncSender, TryRecvError};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 const MONO_CHANNELS: NonZero<u16> = NonZero::new(1).unwrap();
@@ -21,7 +21,7 @@ use mumble_protocol::audio::sample::{AudioFormat, AudioFrame};
 use mumble_protocol::error::{Error, Result};
 use rodio::microphone::{available_inputs, MicrophoneBuilder};
 use rodio::source::Source;
-use tracing::{debug, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 // -- Capture (Microphone) -------------------------------------------
 
@@ -44,6 +44,7 @@ pub struct RodioCapture {
     sequence: u64,
     sample_rx: Option<mpsc::Receiver<Vec<f32>>>,
     _capture_thread: Option<thread::JoinHandle<()>>,
+    running: Arc<AtomicBool>,
     volume: Arc<AtomicU32>,
     pending: Vec<f32>,
     device_name: Option<String>,
@@ -61,6 +62,7 @@ impl RodioCapture {
             sequence: 0,
             sample_rx: None,
             _capture_thread: None,
+            running: Arc::new(AtomicBool::new(false)),
             volume,
             pending: Vec::with_capacity(frame_size * 2),
             device_name: device_name.map(str::to_owned),
@@ -100,6 +102,12 @@ impl AudioCapture for RodioCapture {
 
         if self.pending.len() < self.frame_size {
             return Err(Error::NotEnoughSamples);
+        }
+
+        let max_queued = (self.frame_size * 5).max(4_800); // ~100 ms at 48 kHz
+        if self.pending.len() > max_queued {
+            let excess = self.pending.len() - self.frame_size;
+            let _ = self.pending.drain(..excess);
         }
 
         let vol = f32::from_bits(self.volume.load(Ordering::Relaxed));
@@ -151,20 +159,23 @@ impl AudioCapture for RodioCapture {
             .map_err(|e| Error::InvalidState(format!("Open microphone: {e}")))?;
 
         let config = mic.config();
-        debug!(
-            "rodio microphone opened: rate={}, channels={}",
-            config.sample_rate.get(),
-            config.channel_count.get(),
-        );
-
+        let actual_rate = config.sample_rate.get();
         let mic_channels = config.channel_count.get() as usize;
+        info!(
+            "rodio microphone opened: rate={} Hz, channels={}, resampling={}",
+            actual_rate,
+            mic_channels,
+            actual_rate != 48_000,
+        );
 
         // ~1 s of audio in CAPTURE_CHUNK-sized batches.
         let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(48_000 / CAPTURE_CHUNK);
+        self.running.store(true, Ordering::Relaxed);
+        let running = self.running.clone();
 
         let handle = thread::Builder::new()
             .name("rodio-mic-reader".into())
-            .spawn(move || capture_thread(mic, mic_channels, tx))
+            .spawn(move || capture_thread(mic, mic_channels, actual_rate, tx, running))
             .map_err(|e| Error::InvalidState(format!("Spawn mic thread: {e}")))?;
 
         self.sample_rx = Some(rx);
@@ -174,6 +185,7 @@ impl AudioCapture for RodioCapture {
     }
 
     fn stop(&mut self) -> Result<()> {
+        self.running.store(false, Ordering::Relaxed);
         self.sample_rx = None;
         self._capture_thread = None;
         self.pending.clear();
@@ -190,29 +202,43 @@ const CAPTURE_CHUNK: usize = 480;
 fn capture_thread(
     mut mic: rodio::microphone::Microphone,
     channels: usize,
+    sample_rate: u32,
     tx: SyncSender<Vec<f32>>,
+    running: Arc<AtomicBool>,
 ) {
     let mut chunk: Vec<f32> = Vec::with_capacity(CAPTURE_CHUNK);
-    loop {
+    let mut resampler = super::MonoResampler::new(sample_rate, 48_000);
+    let mut dropped_warned = false;
+
+    while running.load(Ordering::Relaxed) {
         let mut sum = 0.0f32;
         for _ in 0..channels {
             match mic.next() {
                 Some(s) => sum += s,
                 None => {
-                    // Stream ended - flush what we have so the last
-                    // partial chunk is not lost.
                     if !chunk.is_empty() {
-                        let _ = tx.send(chunk);
+                        let _ = tx.try_send(chunk);
                     }
                     return;
                 }
             }
         }
-        chunk.push(sum / channels as f32);
-        if chunk.len() >= CAPTURE_CHUNK {
-            let full = std::mem::replace(&mut chunk, Vec::with_capacity(CAPTURE_CHUNK));
-            if tx.send(full).is_err() {
-                return;
+        let mono = sum / channels as f32;
+        resampler.push(mono, &mut |s| {
+            chunk.push(s);
+        });
+        while chunk.len() >= CAPTURE_CHUNK {
+            let tail = chunk.split_off(CAPTURE_CHUNK);
+            let full = std::mem::replace(&mut chunk, tail);
+            match tx.try_send(full) {
+                Ok(()) => dropped_warned = false,
+                Err(TrySendError::Full(_)) => {
+                    if !dropped_warned {
+                        dropped_warned = true;
+                        warn!("rodio capture channel full, dropping stale mic chunk");
+                    }
+                }
+                Err(TrySendError::Disconnected(_)) => return,
             }
         }
     }
@@ -222,8 +248,9 @@ fn capture_thread(
 
 /// Number of mono samples to mix per refill (20 ms at 48 kHz).
 const MIX_CHUNK_SIZE: usize = 960;
-/// Minimum buffered samples before playback begins (~100 ms).
-const PRE_BUFFER_SAMPLES: usize = 4800;
+/// Minimum buffered samples before playback begins (~40 ms fallback).
+#[cfg(test)]
+const PRE_BUFFER_SAMPLES: usize = 1920;
 /// Refill back-off (in mono samples) when a refill returns no data.
 /// 5 ms keeps the speaker buffer mutex contention bounded (max
 /// ~200 lock attempts/s per source) while letting a transient jitter
@@ -248,8 +275,11 @@ struct MumbleMixerSource {
     chunk_pos: usize,
     chunk_valid: usize,
     primed: bool,
+    prime_wait_samples: usize,
     consecutive_empty: u32,
     running: Arc<AtomicBool>,
+    callback_ticks: Arc<AtomicU64>,
+    observed_packet_samples: Arc<AtomicUsize>,
     last_sample: f32,
     in_underrun: bool,
     ramp_pos: usize,
@@ -289,6 +319,8 @@ impl MumbleMixerSource {
         speaker_volumes: SpeakerVolumes,
         volume: Arc<AtomicU32>,
         running: Arc<AtomicBool>,
+        callback_ticks: Arc<AtomicU64>,
+        observed_packet_samples: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             buffers,
@@ -298,8 +330,11 @@ impl MumbleMixerSource {
             chunk_pos: 0,
             chunk_valid: 0,
             primed: false,
+            prime_wait_samples: 0,
             consecutive_empty: 0,
             running,
+            callback_ticks,
+            observed_packet_samples,
             last_sample: 0.0,
             in_underrun: false,
             ramp_pos: 0,
@@ -331,13 +366,27 @@ impl MumbleMixerSource {
 
         if !self.primed {
             let max_available = bufs.values().map(VecDeque::len).max().unwrap_or(0);
-            if max_available < PRE_BUFFER_SAMPLES {
+            if max_available == 0 {
+                self.prime_wait_samples = 0;
                 self.chunk_pos = 0;
                 self.chunk_valid = 0;
                 self.underrun_cooldown = UNDERRUN_BACKOFF_SAMPLES;
                 return;
             }
+            let (pre_buffer, max_prime_wait) = super::adaptive_prebuffer_targets(
+                self.observed_packet_samples.load(Ordering::Relaxed),
+            );
+            if max_available < pre_buffer {
+                self.prime_wait_samples += UNDERRUN_BACKOFF_SAMPLES;
+                if self.prime_wait_samples < max_prime_wait {
+                    self.chunk_pos = 0;
+                    self.chunk_valid = 0;
+                    self.underrun_cooldown = UNDERRUN_BACKOFF_SAMPLES;
+                    return;
+                }
+            }
             self.primed = true;
+            self.prime_wait_samples = 0;
         }
 
         // try_lock avoids blocking the rodio output thread; on
@@ -393,6 +442,9 @@ impl Iterator for MumbleMixerSource {
         let vol = f32::from_bits(self.volume.load(Ordering::Relaxed));
 
         self.diag.samples_pulled += 1;
+        if self.diag.samples_pulled.is_multiple_of(480) {
+            let _ = self.callback_ticks.fetch_add(1, Ordering::Relaxed);
+        }
         // Log diagnostics every ~1 second (48000 samples at 48 kHz).
         if self.diag.samples_pulled.is_multiple_of(48_000) {
             trace!(
@@ -523,6 +575,10 @@ pub struct RodioMixingPlayback {
     speaker_volumes: SpeakerVolumes,
     volume: Arc<AtomicU32>,
     device_name: Option<String>,
+    stream_error: Arc<Mutex<Option<String>>>,
+    callback_ticks: Arc<AtomicU64>,
+    opened_device: Option<String>,
+    observed_packet_samples: Arc<AtomicUsize>,
 }
 
 impl RodioMixingPlayback {
@@ -539,6 +595,10 @@ impl RodioMixingPlayback {
             speaker_volumes,
             volume,
             device_name: device_name.map(str::to_owned),
+            stream_error: Arc::new(Mutex::new(None)),
+            callback_ticks: Arc::new(AtomicU64::new(0)),
+            opened_device: None,
+            observed_packet_samples: Arc::new(AtomicUsize::new(960)),
         })
     }
 
@@ -559,34 +619,51 @@ impl RodioMixingPlayback {
 
 impl super::MixingPlayback for RodioMixingPlayback {
     fn start(&mut self) -> Result<()> {
-        let builder = if let Some(name) = self.device_name.as_deref() {
+        if let Ok(mut slot) = self.stream_error.lock() {
+            *slot = None;
+        }
+        self.callback_ticks.store(0, Ordering::Relaxed);
+
+        let (builder, resolved_name) = if let Some(name) = self.device_name.as_deref() {
             match Self::find_output_by_name(name) {
                 Some(device) => {
                     debug!("rodio playback: using selected output device '{name}'");
-                    rodio::stream::DeviceSinkBuilder::from_device(device).map_err(|e| {
+                    let b = rodio::stream::DeviceSinkBuilder::from_device(device).map_err(|e| {
                         Error::InvalidState(format!("Open output '{name}': {e}"))
-                    })?
+                    })?;
+                    (b, Some(name.to_string()))
                 }
                 None => {
                     warn!(
                         "rodio playback: selected output device '{name}' not found, falling back to default"
                     );
-                    rodio::stream::DeviceSinkBuilder::from_default_device()
-                        .map_err(|e| Error::InvalidState(format!("Open output device: {e}")))?
+                    let b = rodio::stream::DeviceSinkBuilder::from_default_device()
+                        .map_err(|e| Error::InvalidState(format!("Open output device: {e}")))?;
+                    (b, super::default_output_device_name())
                 }
             }
         } else {
-            rodio::stream::DeviceSinkBuilder::from_default_device()
-                .map_err(|e| Error::InvalidState(format!("Open output device: {e}")))?
+            let b = rodio::stream::DeviceSinkBuilder::from_default_device()
+                .map_err(|e| Error::InvalidState(format!("Open output device: {e}")))?;
+            (b, super::default_output_device_name())
         };
+        let err_slot = self.stream_error.clone();
         let device_sink = builder
+            .with_error_callback(move |err| {
+                error!("rodio output stream error: {err}");
+                if let Ok(mut slot) = err_slot.lock() {
+                    *slot = Some(err.to_string());
+                }
+            })
             .open_stream()
             .map_err(|e| Error::InvalidState(format!("Open output stream: {e}")))?;
         let mixer = device_sink.mixer().clone();
+        self.opened_device = resolved_name;
 
         let cfg = device_sink.config();
-        debug!(
-            "rodio playback opened: device_rate={} Hz, channels={}",
+        info!(
+            "rodio playback opened: device={:?}, device_rate={} Hz, channels={}",
+            self.opened_device,
             cfg.sample_rate().get(),
             cfg.channel_count().get(),
         );
@@ -598,6 +675,8 @@ impl super::MixingPlayback for RodioMixingPlayback {
             self.speaker_volumes.clone(),
             self.volume.clone(),
             self.running.clone(),
+            self.callback_ticks.clone(),
+            self.observed_packet_samples.clone(),
         );
         mixer.add(source);
 
@@ -614,6 +693,22 @@ impl super::MixingPlayback for RodioMixingPlayback {
             bufs.values_mut().for_each(VecDeque::clear);
         }
         Ok(())
+    }
+
+    fn stream_error(&self) -> Option<String> {
+        self.stream_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn callback_ticks(&self) -> u64 {
+        self.callback_ticks.load(Ordering::Relaxed)
+    }
+
+    fn opened_device_name(&self) -> Option<String> {
+        self.opened_device.clone()
+    }
+
+    fn set_observed_packet_samples(&mut self, packet_samples: Arc<AtomicUsize>) {
+        self.observed_packet_samples = packet_samples;
     }
 }
 
@@ -655,7 +750,98 @@ mod tests {
     fn make_source(buffers: SpeakerBuffers, speaker_volumes: SpeakerVolumes) -> MumbleMixerSource {
         let volume = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
         let running = Arc::new(AtomicBool::new(true));
-        MumbleMixerSource::new(buffers, speaker_volumes, volume, running)
+        let ticks = Arc::new(AtomicU64::new(0));
+        let pkt_samples = Arc::new(AtomicUsize::new(960));
+        MumbleMixerSource::new(buffers, speaker_volumes, volume, running, ticks, pkt_samples)
+    }
+
+    #[test]
+    fn adaptive_prebuffer_waits_for_second_60ms_packet_and_avoids_underrun() {
+        let buffers: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
+        let svols: SpeakerVolumes = Arc::new(Mutex::new(HashMap::new()));
+        let pkt_samples = Arc::new(AtomicUsize::new(2880));
+        {
+            let mut bufs = buffers.lock().unwrap();
+            // One 60 ms packet (2880 < 3840 pre-buffer).
+            let _ = bufs.insert(1, VecDeque::from(vec![0.4_f32; 2880]));
+        }
+        let mut src = MumbleMixerSource::new(
+            buffers.clone(),
+            svols,
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicU64::new(0)),
+            pkt_samples,
+        );
+        // Must stay in pre-buffer while waiting for 2nd 60ms packet.
+        assert!((src.next().unwrap()).abs() < 1e-6);
+        assert!(!src.primed);
+
+        // Second 60 ms packet arrives -> 5760 >= 3840 -> primes and plays cleanly.
+        {
+            let mut bufs = buffers.lock().unwrap();
+            bufs.get_mut(&1).unwrap().extend(vec![0.4_f32; 2880]);
+        }
+        // Advance past the 5 ms underrun cooldown (240 samples).
+        let mut played = 0usize;
+        for _ in 0..6000 {
+            if src.next().unwrap().abs() > 0.1 {
+                played += 1;
+            }
+        }
+        assert!(src.primed);
+        assert!(played >= 5000, "expected full 2 packets to play cleanly, got {played}");
+    }
+
+    #[test]
+    fn adaptive_prebuffer_flushes_single_60ms_packet_after_timeout() {
+        let buffers: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
+        let svols: SpeakerVolumes = Arc::new(Mutex::new(HashMap::new()));
+        let pkt_samples = Arc::new(AtomicUsize::new(2880));
+        {
+            let mut bufs = buffers.lock().unwrap();
+            let _ = bufs.insert(1, VecDeque::from(vec![0.5_f32; 2880]));
+        }
+        let mut src = MumbleMixerSource::new(
+            buffers,
+            svols,
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicU64::new(0)),
+            pkt_samples,
+        );
+        let mut played_nonzero = false;
+        for _ in 0..6000 {
+            if src.next().unwrap().abs() > 0.1 {
+                played_nonzero = true;
+                break;
+            }
+        }
+        assert!(played_nonzero, "single 60 ms packet must flush after prime timeout");
+    }
+
+    #[test]
+    fn short_utterance_below_prebuffer_plays_after_prime_timeout() {
+        let buffers: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
+        let svols: SpeakerVolumes = Arc::new(Mutex::new(HashMap::new()));
+
+        // Push a short 20 ms utterance (960 samples < PRE_BUFFER_SAMPLES 1920).
+        {
+            let mut bufs = buffers.lock().unwrap();
+            let _ = bufs.insert(1, VecDeque::from(vec![0.42_f32; 960]));
+        }
+
+        let mut src = make_source(buffers, svols);
+        let mut played_nonzero = false;
+        // Within ~100 ms (4800 samples) the prime timeout must flush it.
+        for _ in 0..4800 {
+            let s = src.next().unwrap();
+            if s.abs() > 0.1 {
+                played_nonzero = true;
+                break;
+            }
+        }
+        assert!(played_nonzero, "short utterance below prebuffer must still play");
     }
 
     #[test]

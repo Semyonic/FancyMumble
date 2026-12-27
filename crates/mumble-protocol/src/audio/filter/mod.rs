@@ -11,7 +11,7 @@ pub mod low_pass;
 pub mod noise_gate;
 pub mod volume;
 
-use crate::audio::sample::AudioFrame;
+use crate::audio::sample::{AudioFrame, SampleFormat};
 use crate::error::Result;
 
 /// A single processing stage that transforms audio in-place.
@@ -69,6 +69,31 @@ impl FilterChain {
         Ok(())
     }
 
+    /// Process a frame through every enabled filter in order, returning
+    /// `(raw_rms, raw_peak, pre_gate_rms)`.
+    ///
+    /// `raw_rms` / `raw_peak` are measured before any filter runs.
+    /// `pre_gate_rms` is measured after AGC/denoiser and immediately before
+    /// `"NoiseGate"` (or after all filters if no enabled noise gate exists),
+    /// so callers can see the signal level the gate actually judged even
+    /// when the gate zeroes a silent frame.
+    pub fn process_measured(&mut self, frame: &mut AudioFrame) -> Result<(f32, f32, f32)> {
+        let (raw_rms, raw_peak) = frame_rms_and_peak(frame);
+        let mut pre_gate_rms: Option<f32> = None;
+        for filter in &mut self.filters {
+            if !filter.is_enabled() {
+                continue;
+            }
+            if pre_gate_rms.is_none() && filter.name() == "NoiseGate" {
+                let (rms, _) = frame_rms_and_peak(frame);
+                pre_gate_rms = Some(rms);
+            }
+            filter.process(frame)?;
+        }
+        let processed_rms = pre_gate_rms.unwrap_or_else(|| frame_rms_and_peak(frame).0);
+        Ok((raw_rms, raw_peak, processed_rms))
+    }
+
     /// Reset all filters in the chain.
     pub fn reset(&mut self) {
         for filter in &mut self.filters {
@@ -98,6 +123,43 @@ impl std::fmt::Debug for FilterChain {
         f.debug_struct("FilterChain")
             .field("filter_count", &self.filters.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// Compute finite `(rms, peak)` for an [`AudioFrame`], returning `(0.0, 0.0)`
+/// when empty or non-finite.
+pub(crate) fn frame_rms_and_peak(frame: &AudioFrame) -> (f32, f32) {
+    match frame.format.sample_format {
+        SampleFormat::F32 => samples_rms_peak(frame.as_f32_samples().iter().copied()),
+        SampleFormat::I16 => {
+            samples_rms_peak(frame.as_i16_samples().iter().map(|&s| f32::from(s) / 32768.0))
+        }
+    }
+}
+
+fn samples_rms_peak(samples: impl Iterator<Item = f32>) -> (f32, f32) {
+    let mut sum_sq = 0.0_f32;
+    let mut peak = 0.0_f32;
+    let mut count: usize = 0;
+    for s in samples {
+        if !s.is_finite() {
+            return (0.0, 0.0);
+        }
+        let abs = s.abs();
+        if abs > peak {
+            peak = abs;
+        }
+        sum_sq += s * s;
+        count += 1;
+    }
+    if count == 0 {
+        return (0.0, 0.0);
+    }
+    let rms = (sum_sq / count as f32).sqrt();
+    if rms.is_finite() && peak.is_finite() {
+        (rms, peak)
+    } else {
+        (0.0, 0.0)
     }
 }
 

@@ -298,6 +298,17 @@ fn reset_state_for_connect(
     state.msgs.channel_unread.clear();
     state.server.config = ServerConfig::default();
     state.audio.voice_state = VoiceState::Inactive;
+    state
+        .audio
+        .server_muted
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    state
+        .audio
+        .server_suppressed
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut health) = state.audio.tx_health.lock() {
+        *health = TxAudioHealthPayload::default();
+    }
     state.server.root_permissions = None;
     // Save signal state before dropping pchat (connect-time reset).
     if let Some(ref pchat) = state.pchat_ctx.pchat {

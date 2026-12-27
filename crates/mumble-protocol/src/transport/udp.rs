@@ -104,6 +104,12 @@ impl<C: CryptState> UdpTransport<C> {
             Error::InvalidState("DNS lookup returned no addresses".into())
         })?;
 
+        Self::connect_addr(server_addr, crypt).await
+    }
+
+    /// Bind a local UDP socket and associate it with a pre-resolved
+    /// server socket address (e.g. matching the active TCP peer IP).
+    pub async fn connect_addr(server_addr: SocketAddr, crypt: C) -> Result<Self> {
         let bind_addr: SocketAddr = if server_addr.is_ipv6() {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
         } else {

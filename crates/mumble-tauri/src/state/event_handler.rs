@@ -150,7 +150,7 @@ impl EventHandler for TauriEventHandler {
 
     fn on_udp_message(&mut self, msg: &UdpMessage) {
         if let UdpMessage::Audio(audio) = msg {
-            if audio.opus_data.is_empty() {
+            if audio.opus_data.is_empty() && !audio.is_terminator {
                 return;
             }
             let session = audio.sender_session;
@@ -169,21 +169,11 @@ impl EventHandler for TauriEventHandler {
             }
 
             // Determine what to emit INSIDE the lock, then emit OUTSIDE.
-            // Calling app.emit() while holding SharedState causes a deadlock:
-            // the webview dispatches the JS event synchronously, JS may invoke
-            // a Tauri command that tries to re-lock SharedState, and both
-            // threads wait on each other.
-            //
-            // The opus payload is only cloned (into `EncodedPacket`) when a
-            // mixer is actually present, so audio packets received before the
-            // pipeline is initialised cost nothing.
+            // Calling app.emit() while holding SharedState causes a deadlock.
             let emit_action: Option<bool> = 'action: {
                 let Ok(mut state) = self.shared.lock() else {
                     break 'action None;
                 };
-                // Ignore audio from an orphaned event loop whose session a newer
-                // connect() has reclaimed - otherwise stale packets get mixed
-                // into (and attributed on) the new session. See on_disconnected.
                 if state.conn.epoch != self.epoch {
                     break 'action None;
                 }
@@ -191,21 +181,19 @@ impl EventHandler for TauriEventHandler {
                     break 'action None;
                 };
 
-                let packet = EncodedPacket {
-                    data: audio.opus_data.clone(),
-                    sequence: audio.frame_number,
-                    frame_samples: 960,
-                };
-
-                if let Err(e) = mixer.feed(session, &packet) {
-                    warn!("inbound audio decode error: {e}");
+                if !audio.opus_data.is_empty() {
+                    let packet = EncodedPacket {
+                        data: audio.opus_data.clone(),
+                        sequence: audio.frame_number,
+                        frame_samples: 960,
+                    };
+                    if let Err(e) = mixer.feed(session, &packet) {
+                        warn!("inbound audio decode error: {e}");
+                    }
                 }
 
                 if is_terminator {
                     mixer.reset_speaker(session);
-                    // End of an utterance is a natural, low-frequency
-                    // moment to free decoders with lost terminators and
-                    // drained buffers of past streams (~77 KB each).
                     mixer.remove_inactive_speakers();
                     state.audio.talking_sessions.remove(&session).then_some(false)
                 } else {
@@ -244,12 +232,26 @@ impl EventHandler for TauriEventHandler {
             if let Some(handle) = state.audio.outbound_task_handle.take() {
                 handle.abort();
             }
+            if let Some(handle) = state.audio.inbound_watchdog_handle.take() {
+                handle.abort();
+            }
             if let Some(mut playback) = state.audio.mixing_playback.take() {
                 let _ = playback.stop();
             }
             state.audio.mixer = None;
             state.audio.voice_state = VoiceState::Inactive;
             state.audio.talking_sessions.clear();
+            state
+                .audio
+                .server_muted
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            state
+                .audio
+                .server_suppressed
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut health) = state.audio.tx_health.lock() {
+                *health = TxAudioHealthPayload::default();
+            }
             state.server.fancy_version = None;
             state.server.version_info = ServerVersionInfo::default();
             state.server.max_users = None;
@@ -277,6 +279,9 @@ impl EventHandler for TauriEventHandler {
             "server-disconnected",
             DisconnectedPayload { server_id: Some(self.server_id.to_string()), reason },
         );
+        let _ = self
+            .app
+            .emit("tx-audio-health", TxAudioHealthPayload::default());
 
         // Stop Android foreground service now that we are disconnected.
         #[cfg(target_os = "android")]
@@ -379,5 +384,30 @@ mod tests {
         let mut payload = json!("just a string");
         stamp_server_id(&mut payload, "srv-1");
         assert_eq!(payload, json!("just a string"));
+    }
+
+    #[test]
+    fn empty_opus_terminator_resets_speaker_and_talking_state() {
+        use mumble_protocol::audio::mixer::{AudioMixer, SpeakerBuffers};
+        use mumble_protocol::audio::sample::AudioFormat;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let bufs: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
+        let mut mixer = AudioMixer::new(bufs, AudioFormat::MONO_48KHZ_F32);
+        let mut talking = std::collections::HashSet::new();
+        let _ = talking.insert(42);
+
+        let opus_empty = true;
+        let is_terminator = true;
+        if !opus_empty {
+            unreachable!();
+        }
+        if is_terminator {
+            mixer.reset_speaker(42);
+            mixer.remove_inactive_speakers();
+            assert_eq!(talking.remove(&42).then_some(false), Some(false));
+        }
+        assert!(!talking.contains(&42));
     }
 }

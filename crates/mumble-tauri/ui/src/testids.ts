@@ -55,6 +55,10 @@ export const TID = {
   // -- Self voice controls (ChannelSidebar) ---------------------------------
   toggleMute: "toggle-mute",
   toggleDeafen: "toggle-deafen",
+  txHealthBar: "tx-health-bar",
+  txHealthPopover: "tx-health-popover",
+  txHealthRestartMic: "tx-health-restart-mic",
+  txHealthToggleTcp: "tx-health-toggle-tcp",
 } as const;
 
 export type TestId = (typeof TID)[keyof typeof TID];

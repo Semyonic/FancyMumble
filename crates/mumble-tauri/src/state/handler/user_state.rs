@@ -41,6 +41,7 @@ impl HandleMessage for mumble_tcp::UserState {
                 if Some(session) == own_session && own_voice_state == VoiceState::Muted {
                     user.self_mute = true;
                 }
+                let own_mute_flags = (Some(session) == own_session).then_some((user.mute, user.suppress));
 
                 if let (Some(ref hash), name) = (&user.hash, &user.name) {
                     maybe_record_name(&resolver, hash, name);
@@ -55,6 +56,12 @@ impl HandleMessage for mumble_tcp::UserState {
                     user.channel_id = ch;
                     (ch, prev)
                 });
+
+                if let Some((srv_mute, srv_suppress)) = own_mute_flags {
+                    use std::sync::atomic::Ordering;
+                    state.audio.server_muted.store(srv_mute, Ordering::Relaxed);
+                    state.audio.server_suppressed.store(srv_suppress, Ordering::Relaxed);
+                }
 
                 let (own_ch, remote_ch) = if let Some((ch, prev)) = channel_move {
                     set_channel_outcome(

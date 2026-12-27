@@ -16,6 +16,7 @@ import ChannelEditorDialog, { canEditChannel, canCreateChannel, canOnlyCreateTem
 import ConfirmDialog from "../../elements/ConfirmDialog";
 import { MoveUsersDialog } from "../move/MoveUsersDialog";
 import { ChannelPasswordDialog } from "./ChannelPasswordDialog";
+import TxAudioHealthBar from "./TxAudioHealthBar";
 import styles from "./ChannelSidebar.module.css";
 import { loadPersonalization } from "../../../personalizationStorage";
 import type { ChannelViewerStyle } from "../../../personalizationStorage";
@@ -636,6 +637,10 @@ export default function ChannelSidebar({ onChannelSelect, onServerInfoToggle, on
           </div>
         );
       })()}
+
+      {currentChannel != null && voiceState !== "inactive" && (
+        <TxAudioHealthBar voiceState={voiceState} />
+      )}
 
       {/* Voice panel */}
       <div className={styles.voicePanel}>

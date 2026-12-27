@@ -50,6 +50,7 @@ export enum TauriEvent {
   ServerLog = "server-log",
   StateChanged = "state-changed",
   StreamPopoutState = "stream-popout-state",
+  TxAudioHealth = "tx-audio-health",
   TypingIndicator = "typing-indicator",
   UnreadChanged = "unread-changed",
   UserTalking = "user-talking",

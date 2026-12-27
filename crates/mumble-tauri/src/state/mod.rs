@@ -18,6 +18,7 @@ mod admin;
 mod audio;
 mod audio_tasks;
 mod calibration;
+mod tx_health;
 mod voice_replay;
 mod channels;
 mod connection;
@@ -60,7 +61,7 @@ pub use types::{
 };
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -94,6 +95,8 @@ pub(super) struct AudioPipelineState {
     pub voice_state: VoiceState,
     pub mixer: Option<AudioMixer>,
     pub mixing_playback: Option<Box<dyn crate::audio::MixingPlayback>>,
+    pub inbound_watchdog_handle: Option<tokio::task::JoinHandle<()>>,
+    pub playback_restarts: Arc<AtomicU32>,
     pub outbound_task_handle: Option<tokio::task::JoinHandle<()>>,
     pub input_volume_handle: Option<Arc<AtomicU32>>,
     pub output_volume_handle: Option<Arc<AtomicU32>>,
@@ -104,6 +107,9 @@ pub(super) struct AudioPipelineState {
     pub voice_replay_stop: Option<tokio::sync::watch::Sender<bool>>,
     pub recording_handle: Option<recording::RecordingHandle>,
     pub talking_sessions: HashSet<u32>,
+    pub server_muted: Arc<AtomicBool>,
+    pub server_suppressed: Arc<AtomicBool>,
+    pub tx_health: Arc<Mutex<TxAudioHealthPayload>>,
 }
 
 /// Server-reported metadata: version info, config limits, and connection details.

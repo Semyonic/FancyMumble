@@ -97,9 +97,18 @@ impl AudioFilter for NoiseGate {
     }
 
     fn process(&mut self, frame: &mut AudioFrame) -> Result<()> {
-        let samples = frame.as_f32_samples();
-        let level = Self::rms(samples);
-        let n = samples.len();
+        let raw_level = Self::rms(frame.as_f32_samples());
+        let level = if raw_level.is_finite() {
+            raw_level
+        } else {
+            for s in frame.as_f32_samples_mut() {
+                if !s.is_finite() {
+                    *s = 0.0;
+                }
+            }
+            0.0
+        };
+        let n = frame.as_f32_samples().len();
 
         self.frame_count += 1;
         // Periodic diagnostic: every ~10 seconds (500 frames at 20ms).
@@ -254,6 +263,21 @@ mod tests {
 
         // The frame should NOT be marked silent.
         assert!(!frame.is_silent);
+        Ok(())
+    }
+
+    #[test]
+    fn nan_frame_does_not_wedge_noise_gate() -> Result<()> {
+        let mut gate = NoiseGate::new(NoiseGateConfig::default());
+        let mut poisoned = make_frame(&vec![f32::NAN; 480]);
+        gate.process(&mut poisoned)?;
+        assert!(poisoned.is_silent);
+        assert!(poisoned.as_f32_samples().iter().all(|s| s.is_finite()));
+
+        let loud: Vec<f32> = vec![0.2; 480];
+        let mut valid = make_frame(&loud);
+        gate.process(&mut valid)?;
+        assert!(!valid.is_silent, "NoiseGate should open cleanly after a NaN frame");
         Ok(())
     }
 }

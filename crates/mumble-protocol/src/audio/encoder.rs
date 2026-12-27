@@ -10,6 +10,22 @@ use crate::error::Result;
 #[cfg(feature = "opus-codec")]
 use crate::error::Error;
 
+/// Maximum Opus payload size accepted by Mumble servers.
+///
+/// Matches the official Mumble desktop client's 960-byte `EncodingOutputBuffer`
+/// so that `payload + protobuf header + 4-byte OCB2 tag` never exceeds
+/// `mumble-server`'s hard 1024-byte `MAX_UDP_PACKET_SIZE` limit (enforced on
+/// both UDP datagrams and TCP `UDPTunnel`).
+pub const MAX_OPUS_PACKET_BYTES: usize = 960;
+
+/// Target Opus payload budget in bytes, leaving 40 bytes of headroom for
+/// constrained-VBR frame variance below [`MAX_OPUS_PACKET_BYTES`].
+pub const MAX_OPUS_PACKET_TARGET_BYTES: usize = 920;
+
+/// Bitrate threshold (bits/s) below which Opus switches to [`OpusApplication::Voip`]
+/// (SILK/hybrid), matching the official Mumble client (`AudioInput.cpp`).
+pub const VOIP_BITRATE_THRESHOLD_BPS: i32 = 32_000;
+
 /// A compressed audio packet ready for network transmission.
 #[derive(Debug, Clone)]
 pub struct EncodedPacket {
@@ -28,6 +44,11 @@ pub trait AudioEncoder: Send + 'static {
 
     /// Encode a single PCM frame into a compressed packet.
     fn encode(&mut self, frame: &AudioFrame) -> Result<EncodedPacket>;
+
+    /// Expected PCM samples per channel per encoded packet, or `None` if arbitrary.
+    fn frame_size_samples(&self) -> Option<usize> {
+        None
+    }
 
     /// Reset encoder state (e.g. at the start of a new transmission).
     fn reset(&mut self);
@@ -83,6 +104,8 @@ pub struct OpusEncoderConfig {
     pub application: OpusApplication,
     /// Enable variable bit-rate.
     pub vbr: bool,
+    /// Enable constrained VBR (caps burst frame sizes near target bitrate).
+    pub vbr_constraint: bool,
     /// Encoder complexity (0-10). Higher = better quality, more CPU.
     pub complexity: i32,
     /// Enable in-band forward error correction.
@@ -112,6 +135,7 @@ impl Default for OpusEncoderConfig {
             frame_size: 960,
             application,
             vbr: true,
+            vbr_constraint: true,
             complexity: 8,
             fec: true,
             packet_loss_percent: 3,
@@ -176,7 +200,7 @@ impl OpusEncoder {
             config,
             format,
             inner,
-            out_buf: vec![0u8; 4000],
+            out_buf: vec![0u8; MAX_OPUS_PACKET_BYTES],
             sequence: 0,
         })
     }
@@ -189,6 +213,8 @@ impl OpusEncoder {
         enc.set_bitrate(opus::Bitrate::Bits(config.bitrate))
             .map_err(|e| Error::OpusCodec(e.to_string()))?;
         enc.set_vbr(config.vbr)
+            .map_err(|e| Error::OpusCodec(e.to_string()))?;
+        enc.set_vbr_constraint(config.vbr_constraint)
             .map_err(|e| Error::OpusCodec(e.to_string()))?;
         enc.set_complexity(config.complexity)
             .map_err(|e| Error::OpusCodec(e.to_string()))?;
@@ -210,7 +236,8 @@ impl AudioEncoder for OpusEncoder {
 
     fn encode(&mut self, frame: &AudioFrame) -> Result<EncodedPacket> {
         let samples = frame.as_f32_samples();
-        // Max Opus packet is ~4000 bytes per the RFC.
+        // Bound output to MAX_OPUS_PACKET_BYTES (960) so Mumble's 1024-byte
+        // UDP/UDPTunnel packet limit is never exceeded.
         let written = self
             .inner
             .encode_float(samples, &mut self.out_buf)
@@ -221,8 +248,12 @@ impl AudioEncoder for OpusEncoder {
             sequence: self.sequence,
             frame_samples: self.config.frame_size as u32,
         };
-        self.sequence += 1;
+        self.sequence += (self.config.frame_size as u64 / 480).max(1);
         Ok(packet)
+    }
+
+    fn frame_size_samples(&self) -> Option<usize> {
+        Some(self.config.frame_size)
     }
 
     fn reset(&mut self) {
@@ -298,9 +329,31 @@ mod tests {
         let mut enc = OpusEncoder::new(config, fmt)?;
         let frame = silent_frame(fmt, frame_size);
         let p0 = enc.encode(&frame)?;
-        let p1 = enc.encode(&frame.clone())?;
+        let p1 = enc.encode(&frame)?;
+        let p2 = enc.encode(&frame)?;
         assert_eq!(p0.sequence, 0);
-        assert_eq!(p1.sequence, 1);
+        assert_eq!(p1.sequence, 2);
+        assert_eq!(p2.sequence, 4);
+
+        let cfg_10ms = OpusEncoderConfig {
+            frame_size: 480,
+            ..OpusEncoderConfig::default()
+        };
+        let mut enc_10 = OpusEncoder::new(cfg_10ms, fmt)?;
+        let frame_10 = silent_frame(fmt, 480);
+        assert_eq!(enc_10.encode(&frame_10)?.sequence, 0);
+        assert_eq!(enc_10.encode(&frame_10)?.sequence, 1);
+        assert_eq!(enc_10.encode(&frame_10)?.sequence, 2);
+
+        let cfg_40ms = OpusEncoderConfig {
+            frame_size: 1920,
+            ..OpusEncoderConfig::default()
+        };
+        let mut enc_40 = OpusEncoder::new(cfg_40ms, fmt)?;
+        let frame_40 = silent_frame(fmt, 1920);
+        assert_eq!(enc_40.encode(&frame_40)?.sequence, 0);
+        assert_eq!(enc_40.encode(&frame_40)?.sequence, 4);
+        assert_eq!(enc_40.encode(&frame_40)?.sequence, 8);
         Ok(())
     }
 
@@ -315,6 +368,67 @@ mod tests {
         enc.reset();
         let p = enc.encode(&frame)?;
         assert_eq!(p.sequence, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn high_bitrate_60ms_never_exceeds_mumble_udp_limit() -> Result<()> {
+        use crate::audio::decoder::{AudioDecoder, OpusDecoder};
+
+        let fmt = AudioFormat::MONO_48KHZ_F32;
+        for frame_size in [1920usize, 2880usize] {
+            let config = OpusEncoderConfig {
+                bitrate: 320_000,
+                frame_size,
+                ..OpusEncoderConfig::default()
+            };
+            let mut enc = OpusEncoder::new(config, fmt)?;
+            let mut dec = OpusDecoder::new(fmt)?;
+            // Complex multi-tone signal at high amplitude to maximize Opus entropy.
+            let mut data = Vec::with_capacity(frame_size * 4);
+            for i in 0..frame_size {
+                let t = i as f32 / 48_000.0;
+                let s = 0.45 * (t * 440.0 * std::f32::consts::TAU).sin()
+                    + 0.35 * (t * 1730.0 * std::f32::consts::TAU).cos()
+                    + 0.15 * (t * 5120.0 * std::f32::consts::TAU).sin();
+                data.extend_from_slice(&s.to_ne_bytes());
+            }
+            for seq_idx in 0..10 {
+                let frame = AudioFrame {
+                    data: data.clone(),
+                    format: fmt,
+                    sequence: seq_idx,
+                    is_silent: false,
+                };
+                let packet = enc.encode(&frame)?;
+                assert!(
+                    !packet.data.is_empty() && packet.data.len() <= MAX_OPUS_PACKET_BYTES,
+                    "packet len {} exceeded limit for frame_size={frame_size}",
+                    packet.data.len()
+                );
+                let decoded = dec.decode(&packet)?;
+                assert_eq!(decoded.as_f32_samples().len(), frame_size);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cbr_and_constrained_vbr_configure_cleanly() -> Result<()> {
+        let fmt = AudioFormat::MONO_48KHZ_F32;
+        for (vbr, vbr_constraint) in [(false, true), (true, true)] {
+            let config = OpusEncoderConfig {
+                bitrate: 96_000,
+                frame_size: 960,
+                vbr,
+                vbr_constraint,
+                ..OpusEncoderConfig::default()
+            };
+            let mut enc = OpusEncoder::new(config, fmt)?;
+            let frame = silent_frame(fmt, 960);
+            let pkt = enc.encode(&frame)?;
+            assert!(!pkt.data.is_empty());
+        }
         Ok(())
     }
 }

@@ -12,6 +12,7 @@
 //! [`InboundPipeline`]: super::pipeline::InboundPipeline
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -69,7 +70,9 @@ struct SpeakerDecoder {
     /// an audible click/pop at the start of every utterance and after
     /// every stream restart.
     needs_fade_in: bool,
+    consecutive_decode_errors: u32,
     last_activity: Instant,
+    last_packet_samples: usize,
 }
 
 impl SpeakerDecoder {
@@ -81,7 +84,9 @@ impl SpeakerDecoder {
             expected_next_seq: None,
             prev_last_sample: None,
             needs_fade_in: true,
+            consecutive_decode_errors: 0,
             last_activity: Instant::now(),
+            last_packet_samples: 960,
         })
     }
 }
@@ -93,6 +98,7 @@ pub struct AudioMixer {
     speakers: HashMap<u32, SpeakerDecoder>,
     buffers: SpeakerBuffers,
     format: AudioFormat,
+    observed_packet_samples: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for AudioMixer {
@@ -111,12 +117,19 @@ impl AudioMixer {
             speakers: HashMap::new(),
             buffers,
             format,
+            observed_packet_samples: Arc::new(AtomicUsize::new(960)),
         }
     }
 
     /// Return a clone of the shared speaker buffers handle.
     pub fn buffers(&self) -> SpeakerBuffers {
         self.buffers.clone()
+    }
+
+    /// Return a shared atomic hint of the largest active remote speaker's
+    /// decoded packet duration in mono samples (480..=2880 at 48 kHz).
+    pub fn observed_packet_samples(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.observed_packet_samples)
     }
 
     /// Decode an incoming audio packet from `session` and queue the
@@ -144,6 +157,10 @@ impl AudioMixer {
                 e.insert(SpeakerDecoder::new(self.format)?)
             }
         };
+        let was_idle = speaker.last_activity.elapsed() > std::time::Duration::from_millis(500);
+        if was_idle && speaker.last_seq.is_some() {
+            speaker.expected_next_seq = None;
+        }
         speaker.last_activity = Instant::now();
 
         // Conservative gap handling: only insert silence padding when
@@ -173,9 +190,28 @@ impl AudioMixer {
             speaker.prev_last_sample = Some(0.0);
         }
 
-        let mut frame = speaker.decoder.decode(packet)?;
+        let mut frame = match speaker.decoder.decode(packet) {
+            Ok(f) => {
+                speaker.consecutive_decode_errors = 0;
+                f
+            }
+            Err(e) => {
+                speaker.consecutive_decode_errors =
+                    speaker.consecutive_decode_errors.saturating_add(1);
+                if speaker.consecutive_decode_errors >= 3 {
+                    speaker.decoder.reset();
+                    speaker.needs_fade_in = true;
+                    speaker.expected_next_seq = None;
+                    speaker.consecutive_decode_errors = 0;
+                }
+                return Err(e);
+            }
+        };
         let consumed_units = frame_seq_units(&frame, self.format);
         speaker.expected_next_seq = Some(packet.sequence + consumed_units);
+        let decoded_samples =
+            (frame.as_f32_samples().len() / frame.format.channels.max(1) as usize).clamp(480, 2880);
+        speaker.last_packet_samples = decoded_samples;
 
         // Cold-start fade-in: a fresh decoder has no warm-up state,
         // and Opus's first decoded sample can be at full speech
@@ -203,6 +239,13 @@ impl AudioMixer {
         // want the crossfade dormant until the next discontinuity.
         speaker.prev_last_sample = None;
         push_samples(&self.buffers, session, &frame);
+        let max_pkt = self
+            .speakers
+            .values()
+            .map(|s| s.last_packet_samples)
+            .max()
+            .unwrap_or(960);
+        self.observed_packet_samples.store(max_pkt, Ordering::Relaxed);
         Ok(())
     }
 
@@ -265,6 +308,9 @@ impl AudioMixer {
         for id in &stale {
             let _ = self.speakers.remove(id);
         }
+        if self.speakers.is_empty() {
+            self.observed_packet_samples.store(960, Ordering::Relaxed);
+        }
         if let Ok(mut bufs) = self.buffers.lock() {
             for id in &stale {
                 let _ = bufs.remove(id);
@@ -278,6 +324,7 @@ impl AudioMixer {
     /// Reset all state (all speakers removed).
     pub fn reset(&mut self) {
         self.speakers.clear();
+        self.observed_packet_samples.store(960, Ordering::Relaxed);
         if let Ok(mut bufs) = self.buffers.lock() {
             bufs.clear();
         }
@@ -1180,5 +1227,101 @@ mod tests {
         // Ensure samples produced by the cap fit in the buffer.
         let max_samples = (huge_jump as usize) * (SAMPLES_PER_SEQ_UNIT as usize);
         assert!(max_samples <= MAX_SPEAKER_BUFFER_SAMPLES);
+    }
+
+    #[cfg(feature = "opus-codec")]
+    #[test]
+    fn idle_speaker_after_lost_terminator_inserts_no_silence() {
+        use crate::audio::encoder::{AudioEncoder, OpusEncoder, OpusEncoderConfig};
+
+        let bufs = make_buffers();
+        let mut mixer = AudioMixer::new(bufs.clone(), AudioFormat::MONO_48KHZ_F32);
+        let config = OpusEncoderConfig::default();
+        let frame_size = config.frame_size;
+        let mut enc = OpusEncoder::new(config, AudioFormat::MONO_48KHZ_F32).unwrap();
+        let silent = crate::audio::sample::AudioFrame {
+            data: vec![0u8; frame_size * 4],
+            format: AudioFormat::MONO_48KHZ_F32,
+            sequence: 0,
+            is_silent: false,
+        };
+
+        let p0 = enc.encode(&silent).unwrap();
+        mixer.feed(7, &p0).unwrap();
+        {
+            bufs.lock().unwrap().get_mut(&7).unwrap().clear();
+        }
+        // Simulate 600ms idle pause (lost terminator) followed by seq jump.
+        mixer.speakers.get_mut(&7).unwrap().last_activity =
+            Instant::now() - std::time::Duration::from_millis(600);
+        let mut p_later = enc.encode(&silent).unwrap();
+        p_later.sequence = 50;
+        mixer.feed(7, &p_later).unwrap();
+
+        let len = bufs.lock().unwrap()[&7].len();
+        assert_eq!(len, frame_size, "expected only 1 frame without silence padding");
+    }
+
+    #[cfg(feature = "opus-codec")]
+    #[test]
+    fn consecutive_decode_errors_reset_speaker_decoder() {
+        use crate::audio::encoder::{AudioEncoder, OpusEncoder, OpusEncoderConfig};
+
+        let bufs = make_buffers();
+        let mut mixer = AudioMixer::new(bufs, AudioFormat::MONO_48KHZ_F32);
+        let config = OpusEncoderConfig::default();
+        let frame_size = config.frame_size;
+        let mut enc = OpusEncoder::new(config, AudioFormat::MONO_48KHZ_F32).unwrap();
+        let silent = crate::audio::sample::AudioFrame {
+            data: vec![0u8; frame_size * 4],
+            format: AudioFormat::MONO_48KHZ_F32,
+            sequence: 0,
+            is_silent: false,
+        };
+        let valid = enc.encode(&silent).unwrap();
+        mixer.feed(9, &valid).unwrap();
+
+        let corrupt = EncodedPacket {
+            data: vec![0xFF; 3],
+            sequence: 2,
+            frame_samples: 960,
+        };
+        assert!(mixer.feed(9, &corrupt).is_err());
+        assert_eq!(mixer.speakers[&9].consecutive_decode_errors, 1);
+        assert!(mixer.feed(9, &corrupt).is_err());
+        assert_eq!(mixer.speakers[&9].consecutive_decode_errors, 2);
+        assert!(mixer.feed(9, &corrupt).is_err());
+        assert_eq!(mixer.speakers[&9].consecutive_decode_errors, 0);
+        assert!(mixer.speakers[&9].needs_fade_in);
+    }
+
+    #[cfg(feature = "opus-codec")]
+    #[test]
+    fn observed_packet_samples_tracks_40ms_and_60ms_senders() {
+        use crate::audio::encoder::{AudioEncoder, OpusEncoder, OpusEncoderConfig};
+
+        let bufs = make_buffers();
+        let mut mixer = AudioMixer::new(bufs, AudioFormat::MONO_48KHZ_F32);
+        let hint = mixer.observed_packet_samples();
+        assert_eq!(hint.load(Ordering::Relaxed), 960);
+
+        for (speaker, frame_size) in [(1, 480usize), (2, 1920), (3, 2880)] {
+            let cfg = OpusEncoderConfig {
+                frame_size,
+                ..OpusEncoderConfig::default()
+            };
+            let mut enc = OpusEncoder::new(cfg, AudioFormat::MONO_48KHZ_F32).unwrap();
+            let frame = crate::audio::sample::AudioFrame {
+                data: vec![0u8; frame_size * 4],
+                format: AudioFormat::MONO_48KHZ_F32,
+                sequence: 0,
+                is_silent: false,
+            };
+            let pkt = enc.encode(&frame).unwrap();
+            mixer.feed(speaker, &pkt).unwrap();
+        }
+        assert_eq!(hint.load(Ordering::Relaxed), 2880);
+        mixer.reset();
+        assert_eq!(hint.load(Ordering::Relaxed), 960);
     }
 }
