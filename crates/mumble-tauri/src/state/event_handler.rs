@@ -359,6 +359,7 @@ fn stamp_server_id(payload: &mut serde_json::Value, id: &str) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, reason = "expect is acceptable in test code")]
     use super::{receive_audio, stamp_server_id};
     use serde_json::json;
 
@@ -419,7 +420,7 @@ mod tests {
 
         assert_eq!(receive_audio(&mut state, &speech), Some(true));
         assert_eq!(receive_audio(&mut state, &speech), None, "already talking");
-        let queued = |b: &SpeakerBuffers| b.lock().expect("lock").get(&42).map_or(0, |q| q.len());
+        let queued = |b: &SpeakerBuffers| b.lock().expect("lock").get(&42).map_or(0, std::collections::VecDeque::len);
         let before = queued(&buffers);
         assert!(before > 0);
 

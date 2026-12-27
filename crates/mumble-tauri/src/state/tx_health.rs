@@ -12,13 +12,21 @@ use mumble_protocol::client::OutboundTransportStats;
 use super::types::{AudioSettings, TxAudioHealthPayload, TxHealthEvent, TxHealthStatus, VoiceState};
 
 pub(super) const MAX_RECENT_EVENTS: usize = 10;
-pub(super) const MAX_RECOVERY_ATTEMPTS: u32 = 3;
-pub(super) const RECOVERY_BACKOFF_SECS: [u64; 3] = [1, 2, 4];
+const RECOVERY_BACKOFF_SECS: [u64; 4] = [1, 2, 4, 10];
 pub(super) const HEALTH_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const STALL_THRESHOLD: Duration = Duration::from_millis(3_500);
 const HEALTHY_RESET_AGE: Duration = Duration::from_secs(5);
 const PROBE_COOLDOWN: Duration = Duration::from_secs(3);
 const SPEECH_RAW_RMS_FLOOR: f32 = 0.015;
+
+/// Wait before reopening the microphone after `failed_attempts` tries.
+///
+/// There is no last attempt: a headset that comes back after a minute has to
+/// work without the user toggling mute.
+pub(super) fn recovery_backoff(failed_attempts: u32) -> Duration {
+    let idx = (failed_attempts as usize).min(RECOVERY_BACKOFF_SECS.len() - 1);
+    Duration::from_secs(RECOVERY_BACKOFF_SECS[idx])
+}
 
 /// Action returned by [`TxHealthTracker::evaluate_transport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -564,6 +572,12 @@ mod tests {
         assert_eq!(tracker.recent_events.len(), MAX_RECENT_EVENTS);
         assert_eq!(tracker.recent_events.front().unwrap().detail, "event 5");
         assert_eq!(tracker.recent_events.back().unwrap().detail, "event 14");
+    }
+
+    #[test]
+    fn microphone_recovery_slows_down_but_never_stops() {
+        let waits: Vec<u64> = [0, 1, 2, 3, 50, u32::MAX].map(|n| recovery_backoff(n).as_secs()).into();
+        assert_eq!(waits, [1, 2, 4, 10, 10, 10]);
     }
 
     #[test]

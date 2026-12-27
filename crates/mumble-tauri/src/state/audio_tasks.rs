@@ -21,8 +21,8 @@ use super::calibration::{
     frame_peak, frame_rms, CalibrationResult, Calibrator, AUTO_CALIBRATION_WINDOW,
 };
 use super::tx_health::{
-    ProbeAction, TransportSnapshot, TxHealthTracker, HEALTH_EMIT_INTERVAL,
-    MAX_RECOVERY_ATTEMPTS, RECOVERY_BACKOFF_SECS, STALL_THRESHOLD,
+    recovery_backoff, ProbeAction, TransportSnapshot, TxHealthTracker, HEALTH_EMIT_INTERVAL,
+    STALL_THRESHOLD,
 };
 use super::types::{
     AudioSettings, MicAmplitudePayload, TxAudioHealthPayload, VoiceActivationCalibrationPayload,
@@ -110,13 +110,7 @@ pub(super) async fn outbound_audio_loop(
     let mut last_tick = tokio::time::Instant::now();
     let mut last_emit = Instant::now();
     #[cfg(not(target_os = "android"))]
-    let mut known_default_input = if ctx.audio_settings.selected_device.is_none() {
-        crate::audio::default_input_device_name()
-    } else {
-        None
-    };
-    #[cfg(not(target_os = "android"))]
-    let mut last_default_check = Instant::now();
+    let mut default_input = DefaultInputWatch::new();
     let mut guard = TalkingGuard {
         app: ctx.app.clone(),
         session: ctx.own_session,
@@ -143,29 +137,12 @@ pub(super) async fn outbound_audio_loop(
 
         #[cfg(not(target_os = "android"))]
         if ctx.audio_settings.selected_device.is_none()
-            && pipeline.is_some()
-            && now.duration_since(last_default_check) >= Duration::from_secs(2)
+            && default_input.changed(now, crate::audio::default_input_device_name)
         {
-            last_default_check = now;
-            if let Some(cur_default) = crate::audio::default_input_device_name() {
-                if known_default_input.as_deref() != Some(cur_default.as_str()) {
-                    warn!(
-                        "outbound_audio: OS default input changed ({:?} -> {:?}), restarting capture",
-                        known_default_input, cur_default
-                    );
-                    known_default_input = Some(cur_default);
-                    tracker.push_event(
-                        "default_input_changed",
-                        "Default microphone changed, switching stream",
-                    );
-                    if let Some(ref mut p) = pipeline {
-                        let _ = p.stop();
-                    }
-                    pipeline = None;
-                    clear_talking_guard(&mut guard);
-                    next_recovery_at = Some(now);
-                }
-            }
+            warn!("outbound_audio: OS default input changed, restarting capture");
+            tracker.push_event("default_input_changed", "Default microphone changed, switching stream");
+            close_pipeline(&mut pipeline, &mut guard);
+            next_recovery_at = Some(now);
         }
 
         step_pipeline(
@@ -195,6 +172,39 @@ pub(super) async fn outbound_audio_loop(
     }
 }
 
+/// Notices when the OS default microphone changes while we follow it.
+#[cfg(not(target_os = "android"))]
+struct DefaultInputWatch {
+    known: Option<String>,
+    last_check: Option<Instant>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl DefaultInputWatch {
+    const CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+    /// The first check only records the baseline, so it runs right away.
+    fn new() -> Self {
+        Self { known: None, last_check: None }
+    }
+
+    /// `query` asks the OS and is only called when a check is due.  A missing
+    /// default (device unplugged, nothing else left) is not a change: the
+    /// comparison resumes with whatever device shows up next.
+    fn changed(&mut self, now: Instant, query: impl FnOnce() -> Option<String>) -> bool {
+        if self.last_check.is_some_and(|t| now.duration_since(t) < Self::CHECK_INTERVAL) {
+            return false;
+        }
+        self.last_check = Some(now);
+        let Some(current) = query() else {
+            return false;
+        };
+        let changed = self.known.as_ref().is_some_and(|known| *known != current);
+        self.known = Some(current);
+        changed
+    }
+}
+
 async fn start_initial_pipeline(
     pipeline: &mut Option<OutboundPipeline>,
     tracker: &mut TxHealthTracker,
@@ -206,8 +216,10 @@ async fn start_initial_pipeline(
         warn!("outbound_audio_loop: capture start failed: {e}");
         tracker.record_capture_error(e.to_string());
         *pipeline = None;
-        return schedule_recovery(tracker, Instant::now());
+        return Some(Instant::now() + recovery_backoff(tracker.c.recovery_attempts));
     }
+    // Opening a Bluetooth microphone can take seconds; do not count that as a stall.
+    tracker.last_frame_at = Instant::now();
     tokio::task::yield_now().await;
     while p.tick().is_ok_and(|t| !matches!(t, OutboundTick::NoData)) {}
     None
@@ -231,24 +243,24 @@ fn step_pipeline(
             }
         }
         if tracker.capture_error.is_some() {
-            let _ = p.stop();
-            *pipeline = None;
-            clear_talking_guard(guard);
-            *next_recovery_at = schedule_recovery(tracker, now);
-        } else if tracker.c.frames_captured > 0
-            && now.duration_since(tracker.last_frame_at) >= STALL_THRESHOLD
-            && tracker.c.recovery_attempts < MAX_RECOVERY_ATTEMPTS
-        {
+            close_pipeline(pipeline, guard);
+            *next_recovery_at = Some(now + recovery_backoff(tracker.c.recovery_attempts));
+        } else if now.duration_since(tracker.last_frame_at) >= STALL_THRESHOLD {
             warn!("outbound_audio: capture stalled, restarting capture pipeline");
             tracker.push_event("capture_stalled", "No audio frames for 3.5s, restarting mic");
-            let _ = p.stop();
-            *pipeline = None;
-            clear_talking_guard(guard);
-            *next_recovery_at = Some(now);
+            close_pipeline(pipeline, guard);
+            *next_recovery_at = Some(now + recovery_backoff(tracker.c.recovery_attempts));
         }
     } else if next_recovery_at.is_some_and(|at| now >= at) {
         attempt_capture_recovery(ctx, pipeline, tracker, next_recovery_at, now);
     }
+}
+
+fn close_pipeline(pipeline: &mut Option<OutboundPipeline>, guard: &mut TalkingGuard) {
+    if let Some(mut p) = pipeline.take() {
+        let _ = p.stop();
+    }
+    clear_talking_guard(guard);
 }
 
 fn clear_talking_guard(guard: &mut TalkingGuard) {
@@ -259,14 +271,6 @@ fn clear_talking_guard(guard: &mut TalkingGuard) {
             let _ = app.emit("user-talking", (session, false));
         }
     }
-}
-
-fn schedule_recovery(tracker: &mut TxHealthTracker, now: Instant) -> Option<Instant> {
-    if tracker.c.recovery_attempts >= MAX_RECOVERY_ATTEMPTS {
-        return None;
-    }
-    let idx = (tracker.c.recovery_attempts as usize).min(RECOVERY_BACKOFF_SECS.len() - 1);
-    Some(now + Duration::from_secs(RECOVERY_BACKOFF_SECS[idx]))
 }
 
 fn attempt_capture_recovery(
@@ -299,13 +303,13 @@ fn attempt_capture_recovery(
             Err(e) => {
                 warn!("outbound_audio: recovery start failed (attempt {attempt}): {e}");
                 tracker.record_capture_error(e.to_string());
-                *next_recovery_at = schedule_recovery(tracker, now);
+                *next_recovery_at = Some(now + recovery_backoff(attempt));
             }
         },
         Err(e) => {
             warn!("outbound_audio: recovery build failed (attempt {attempt}): {e}");
             tracker.record_capture_error(e);
-            *next_recovery_at = schedule_recovery(tracker, now);
+            *next_recovery_at = Some(now + recovery_backoff(attempt));
         }
     }
 }
@@ -652,4 +656,27 @@ fn update_voice_activation_if_changed(
         hold_frames: settings.hold_frames,
         max_gain_db: settings.max_gain_db,
     })
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_input_watch_reports_each_change_once() {
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let name = |n: &str| Some(n.to_string());
+        let mut watch = DefaultInputWatch::new();
+
+        assert!(!watch.changed(at(0), || name("Built-in")), "first check is the baseline");
+        assert!(!watch.changed(at(1), || unreachable!("not due yet")));
+        assert!(watch.changed(at(2), || name("Headset")));
+        assert!(!watch.changed(at(4), || name("Headset")));
+        // Headset unplugged with no other microphone, then plugged in again: the
+        // slow retry reopens it, so this is not a change of the default.
+        assert!(!watch.changed(at(6), || None));
+        assert!(!watch.changed(at(8), || name("Headset")));
+        assert!(watch.changed(at(10), || name("Built-in")));
+    }
 }
