@@ -1,0 +1,119 @@
+# Windows build of the fork: unit tests plus an unsigned installer as artifact.
+name: Windows installer
+
+on:
+  push:
+    branches: [feat/voice-reliability]
+    paths-ignore:
+      - "decky-plugin/**"
+      - "docs/**"
+      - "spike/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+jobs:
+  test:
+    name: Tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-test
+          workspaces: |
+            .
+            crates/signal-bridge
+
+      - name: Install protoc
+        run: choco install protoc -y
+
+      # tauri-build needs the frontend folder to exist.
+      - name: Install Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/mumble-tauri/ui/package-lock.json
+
+      - name: Build frontend
+        working-directory: crates/mumble-tauri/ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Protocol tests
+        run: cargo test -p mumble-protocol --features "opus-codec rnnoise-denoiser" --lib --test audio_quality
+
+      - name: App tests
+        run: cargo test -p mumble-tauri --lib
+
+  installer:
+    name: Installer (x64)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-installer
+          workspaces: |
+            .
+            crates/signal-bridge
+
+      - name: Install protoc
+        run: choco install protoc -y
+
+      - name: Install Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/mumble-tauri/ui/package-lock.json
+
+      - name: Install npm dependencies
+        working-directory: crates/mumble-tauri/ui
+        run: npm ci
+
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
+
+      # Empty updater endpoints: an upstream release must not replace this
+      # build, it does not contain the fork's voice fixes.
+      - name: Build installer
+        working-directory: crates/mumble-tauri
+        shell: bash
+        run: >-
+          cargo tauri build --bundles nsis
+          --config '{"bundle":{"createUpdaterArtifacts":false,"resources":["signal-bridge/*.dll"]},"plugins":{"updater":{"endpoints":[]}}}'
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: fancymumble-windows-x64
+          path: target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 14
