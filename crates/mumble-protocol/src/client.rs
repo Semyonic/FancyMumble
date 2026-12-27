@@ -137,8 +137,6 @@ pub struct OutboundTransportStats {
     pub rx_resyncs_requested: AtomicU64,
     /// Number of server-supplied decrypt nonces applied by the UDP reader.
     pub rx_resyncs_applied: AtomicU64,
-    /// Number of times the UDP reader task exited unexpectedly and triggered recovery.
-    pub udp_reader_restarts: AtomicU64,
 }
 
 /// Handle returned to callers for submitting commands into the running client.
@@ -179,10 +177,8 @@ impl ClientHandle {
 
     /// Toggle force-TCP mode at runtime.
     ///
-    /// When set to `true`, any active UDP transport is torn down and audio
-    /// falls back to the TCP tunnel.  When set back to `false`, the event
-    /// loop re-establishes UDP using the stored crypto material from the
-    /// last `CryptSetup`.
+    /// `true` sends audio through the TCP tunnel.  The UDP socket stays open
+    /// so that `false` can return to UDP once a ping echo confirms the path.
     pub fn set_force_tcp(&self, force: bool) {
         // watch::Sender::send only fails if all receivers are dropped,
         // which means the event loop has already exited.
@@ -320,7 +316,7 @@ async fn event_loop<H: EventHandler>(
     let mut outbound_audio_count: u64 = 0;
     let mut loop_iteration: u64 = 0;
     let mut last_tcp_recv = tokio::time::Instant::now();
-    let mut liveness_interval = tokio::time::interval(Duration::from_secs(5));
+    let mut liveness_interval = tokio::time::interval(UDP_PING_INTERVAL);
     liveness_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let _ = liveness_interval.tick().await;
 
@@ -426,8 +422,7 @@ async fn select_next_work_item<H: EventHandler>(
         item = wq_receiver.recv() => Some(item),
         Some(msg) = audio_out_rx.recv() => {
             handle_outbound_audio_msg(
-                &msg, udp_sender, udp_reader_task, udp_resync_tx, stored_crypto,
-                udp_liveness, outbound_tx, outbound_audio_count,
+                &msg, udp_sender, udp_liveness, outbound_tx, outbound_audio_count,
                 state.connection.supports_protobuf_audio(), transport_stats, handler,
             );
             None
@@ -446,15 +441,18 @@ async fn select_next_work_item<H: EventHandler>(
             None
         }
         result = await_optional_task(udp_reader_task), if udp_reader_task.is_some() => {
+            // The reader survives socket errors, so this is a bug or a panic.  Do
+            // not start over with the login nonces: the server would reject
+            // the packets, and reusing nonces breaks the encryption.
+            error!("UDP reader exited: {result:?}; using the TCP tunnel for the rest of the session");
             *udp_reader_task = None;
-            warn!("UDP reader exited unexpectedly: {result:?}");
-            if udp_sender.is_some() {
-                let _ = transport_stats.udp_reader_restarts.fetch_add(1, Ordering::Relaxed);
-                trigger_udp_fallback(
-                    udp_sender, udp_reader_task, udp_resync_tx, stored_crypto,
-                    udp_liveness, transport_stats, handler, Some(Duration::from_secs(2)),
-                );
-            }
+            *udp_sender = None;
+            *udp_resync_tx = None;
+            *stored_crypto = None;
+            trigger_udp_fallback(
+                udp_liveness, transport_stats, outbound_tx,
+                state.connection.supports_protobuf_audio(), handler,
+            );
             None
         }
         _ = liveness_interval.tick() => {
@@ -487,9 +485,6 @@ async fn select_next_work_item<H: EventHandler>(
 fn handle_outbound_audio_msg<H: EventHandler>(
     msg: &UdpMessage,
     udp_sender: &mut Option<UdpSender>,
-    udp_reader_task: &mut Option<tokio::task::JoinHandle<()>>,
-    udp_resync_tx: &mut Option<mpsc::Sender<Vec<u8>>>,
-    stored_crypto: &mut Option<StoredCrypto>,
     udp_liveness: &mut UdpLivenessState,
     outbound_tx: &mpsc::Sender<ControlMessage>,
     outbound_audio_count: &mut u64,
@@ -507,16 +502,8 @@ fn handle_outbound_audio_msg<H: EventHandler>(
         transport_stats,
     );
     if udp_liveness.record_send_outcome(hard_err) {
-        trigger_udp_fallback(
-            udp_sender,
-            udp_reader_task,
-            udp_resync_tx,
-            stored_crypto,
-            udp_liveness,
-            transport_stats,
-            handler,
-            Some(Duration::from_secs(5)),
-        );
+        warn!("UDP sends keep failing, switching audio to the TCP tunnel");
+        trigger_udp_fallback(udp_liveness, transport_stats, outbound_tx, protobuf_audio, handler);
     }
 }
 
@@ -732,10 +719,12 @@ impl<H: EventHandler> EventLoopCtx<'_, H> {
             }
             ServerMessage::Udp(udp_msg) => {
                 trace!("handle_server_message: UDP message");
-                if self.udp_liveness.on_udp_received(self.transport_stats) {
-                    self.handler.on_audio_transport_changed(true);
-                }
                 if let UdpMessage::Ping(p) = udp_msg {
+                    let now = tokio::time::Instant::now();
+                    if !self.force_tcp && self.udp_liveness.on_udp_pong(self.transport_stats, now) {
+                        info!("UDP path confirmed by ping echo");
+                        self.handler.on_audio_transport_changed(true);
+                    }
                     let _ = self
                         .transport_stats
                         .udp_pongs_received
@@ -944,40 +933,63 @@ impl UdpSender {
 }
 
 const TCP_RECV_TIMEOUT: Duration = Duration::from_secs(30);
-const REPROBE_BACKOFF_SECS: [u64; 3] = [15, 30, 60];
+/// How often the UDP path is probed with a ping.
+const UDP_PING_INTERVAL: Duration = Duration::from_secs(2);
+/// Unanswered pings before audio moves to the TCP tunnel.
 const MAX_MISSED_UDP_PINGS: u32 = 3;
 const MAX_CONSECUTIVE_SEND_ERRORS: u32 = 3;
+const RESYNC_EVERY_MISSED_PINGS: u32 = 30;
+/// Answered pings in a row before audio moves back to UDP after a fallback.
+const RECOVERY_PONGS: u32 = 3;
+const MAX_RECOVERY_PONGS: u32 = 24;
+/// A fallback this soon after a recovery means the path is flapping.
+const FLAPPING_WINDOW: Duration = Duration::from_secs(60);
 
+/// Decides whether outbound audio may use UDP.
+///
+/// Only ping echoes count as proof: they need both directions.  Voice from
+/// others only shows that the downlink works, and trusting it would hide
+/// exactly the case where we hear them but they do not hear us.
 #[derive(Debug, Default)]
 struct UdpLivenessState {
+    /// Audio is sent over UDP.
     verified: bool,
     missed_udp_pings: u32,
-    reprobe_at: Option<tokio::time::Instant>,
-    backoff_idx: usize,
+    /// Echoes still required before `verified` is set.
+    pongs_needed: u32,
+    pongs_in_a_row: u32,
     consecutive_send_errors: u32,
-    was_in_fallback: bool,
+    in_fallback: bool,
+    recovered_at: Option<tokio::time::Instant>,
 }
 
 impl UdpLivenessState {
+    /// Start confirming the path from scratch; one echo is enough.
     fn on_udp_started(&mut self) {
-        self.verified = false;
-        self.missed_udp_pings = 0;
-        self.reprobe_at = None;
-        self.consecutive_send_errors = 0;
+        *self = Self { pongs_needed: 1, ..Self::default() };
     }
 
-    fn on_udp_received(&mut self, stats: &OutboundTransportStats) -> bool {
+    fn on_ping_sent(&mut self) {
+        self.missed_udp_pings = self.missed_udp_pings.saturating_add(1);
+        if self.missed_udp_pings > 1 {
+            self.pongs_in_a_row = 0;
+        }
+    }
+
+    /// Record a ping echo.  Returns `true` when audio may now use UDP.
+    fn on_udp_pong(&mut self, stats: &OutboundTransportStats, now: tokio::time::Instant) -> bool {
         self.missed_udp_pings = 0;
-        self.backoff_idx = 0;
         self.consecutive_send_errors = 0;
-        if self.verified {
+        self.pongs_in_a_row = self.pongs_in_a_row.saturating_add(1);
+        if self.verified || self.pongs_in_a_row < self.pongs_needed {
             return false;
         }
         self.verified = true;
         stats.udp_active.store(true, Ordering::Relaxed);
         stats.udp_fallback_active.store(false, Ordering::Relaxed);
-        if self.was_in_fallback {
-            self.was_in_fallback = false;
+        if self.in_fallback {
+            self.in_fallback = false;
+            self.recovered_at = Some(now);
             let _ = stats.udp_recoveries.fetch_add(1, Ordering::Relaxed);
         }
         true
@@ -997,40 +1009,43 @@ impl UdpLivenessState {
         }
     }
 
-    fn enter_fallback(
-        &mut self,
-        stats: &OutboundTransportStats,
-        now: tokio::time::Instant,
-        fast_reprobe: Option<Duration>,
-    ) -> bool {
-        let should_notify = self.verified || !self.was_in_fallback;
+    /// Move audio to the TCP tunnel.  Returns `false` when it already was there.
+    fn enter_fallback(&mut self, stats: &OutboundTransportStats, now: tokio::time::Instant) -> bool {
+        if self.in_fallback {
+            return false;
+        }
+        let flapping = self.recovered_at.is_some_and(|t| now.duration_since(t) < FLAPPING_WINDOW);
+        self.pongs_needed = if flapping {
+            (self.pongs_needed * 2).clamp(RECOVERY_PONGS, MAX_RECOVERY_PONGS)
+        } else {
+            RECOVERY_PONGS
+        };
         self.verified = false;
-        self.missed_udp_pings = 0;
+        self.in_fallback = true;
+        self.pongs_in_a_row = 0;
         self.consecutive_send_errors = 0;
-        self.was_in_fallback = true;
         stats.udp_active.store(false, Ordering::Relaxed);
         stats.udp_fallback_active.store(true, Ordering::Relaxed);
         let _ = stats.udp_fallbacks.fetch_add(1, Ordering::Relaxed);
-        let delay = fast_reprobe.unwrap_or_else(|| {
-            let secs = REPROBE_BACKOFF_SECS[self.backoff_idx.min(REPROBE_BACKOFF_SECS.len() - 1)];
-            if self.backoff_idx + 1 < REPROBE_BACKOFF_SECS.len() {
-                self.backoff_idx += 1;
-            }
-            Duration::from_secs(secs)
-        });
-        self.reprobe_at = Some(now + delay);
-        should_notify
+        true
     }
 
     fn on_force_tcp(&mut self, stats: &OutboundTransportStats) {
-        self.verified = false;
-        self.missed_udp_pings = 0;
-        self.reprobe_at = None;
-        self.backoff_idx = 0;
-        self.consecutive_send_errors = 0;
-        self.was_in_fallback = false;
+        *self = Self::default();
         stats.udp_active.store(false, Ordering::Relaxed);
         stats.udp_fallback_active.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Ask the server to send us voice through the TCP tunnel.
+///
+/// The server keeps sending voice to our UDP address until it receives any
+/// `UDPTunnel` message.  Talking over the tunnel does that as a side effect,
+/// but someone who only listens would hear nothing after a fallback.
+fn request_tunnelled_voice(outbound_tx: &mpsc::Sender<ControlMessage>, protobuf_audio: bool) {
+    let ping = crate::transport::udp::encode_udp_message_for(&udp_ping_message(), protobuf_audio);
+    if outbound_tx.try_send(ControlMessage::UdpTunnel(ping)).is_err() {
+        debug!("could not request tunnelled voice; repeated on the next liveness tick");
     }
 }
 
@@ -1112,45 +1127,28 @@ fn send_one_audio_packet(
     hard_err
 }
 
-/// Stored key material from the last `CryptSetup` so UDP can be
-/// (re-)enabled at runtime when `force_tcp` is toggled off or on recovery.
+/// Key material from the last full `CryptSetup`, used to open the UDP path
+/// when that was not possible at login (`force_tcp`, or no network route).
 struct StoredCrypto {
     key: Vec<u8>,
     client_nonce: Vec<u8>,
     server_nonce: Vec<u8>,
-    latest_encrypt_iv: Option<[u8; 16]>,
 }
 
-fn teardown_udp_transport(
-    udp_sender: &mut Option<UdpSender>,
-    udp_reader_task: &mut Option<tokio::task::JoinHandle<()>>,
-    udp_resync_tx: &mut Option<mpsc::Sender<Vec<u8>>>,
-    stored_crypto: &mut Option<StoredCrypto>,
-) {
-    if let Some(task) = udp_reader_task.take() {
-        task.abort();
-    }
-    if let Some(sender) = udp_sender.take() {
-        if let Some(ref mut crypto) = stored_crypto {
-            crypto.latest_encrypt_iv = Some(*sender.crypt.encrypt_iv());
-        }
-    }
-    *udp_resync_tx = None;
-}
-
-#[allow(clippy::too_many_arguments, reason = "coordinates UDP teardown, fallback state, and handler callback")]
+/// Route audio through the TCP tunnel while the UDP path is not usable.
+///
+/// The socket and its reader stay open for the whole session: the server
+/// learns our UDP address once and ignores packets from any other port, so
+/// UDP could never recover on a new socket.
 fn trigger_udp_fallback<H: EventHandler>(
-    udp_sender: &mut Option<UdpSender>,
-    udp_reader_task: &mut Option<tokio::task::JoinHandle<()>>,
-    udp_resync_tx: &mut Option<mpsc::Sender<Vec<u8>>>,
-    stored_crypto: &mut Option<StoredCrypto>,
     udp_liveness: &mut UdpLivenessState,
     transport_stats: &OutboundTransportStats,
+    outbound_tx: &mpsc::Sender<ControlMessage>,
+    protobuf_audio: bool,
     handler: &mut H,
-    fast_reprobe: Option<Duration>,
 ) {
-    teardown_udp_transport(udp_sender, udp_reader_task, udp_resync_tx, stored_crypto);
-    if udp_liveness.enter_fallback(transport_stats, tokio::time::Instant::now(), fast_reprobe) {
+    if udp_liveness.enter_fallback(transport_stats, tokio::time::Instant::now()) {
+        request_tunnelled_voice(outbound_tx, protobuf_audio);
         handler.on_audio_transport_changed(false);
     }
 }
@@ -1202,7 +1200,6 @@ async fn handle_crypt_setup<H: EventHandler>(
         key: key.clone(),
         client_nonce: client_nonce.clone(),
         server_nonce: server_nonce.clone(),
-        latest_encrypt_iv: None,
     });
 
     if force_tcp {
@@ -1216,7 +1213,6 @@ async fn handle_crypt_setup<H: EventHandler>(
         key,
         client_nonce,
         server_nonce,
-        false,
         udp_config,
         tcp_peer_addr,
         wq_sender,
@@ -1281,21 +1277,21 @@ async fn handle_force_tcp_change<H: EventHandler>(
     udp_liveness: &mut UdpLivenessState,
 ) {
     if force_tcp {
-        teardown_udp_transport(udp_sender, udp_reader_task, udp_resync_tx, stored_crypto);
         udp_liveness.on_force_tcp(transport_stats);
+        if udp_sender.is_some() {
+            request_tunnelled_voice(outbound_tx, protobuf_audio);
+        }
         info!("force_tcp enabled at runtime, switched to TCP tunnel");
         handler.on_audio_transport_changed(false);
+    } else if udp_sender.is_some() {
+        info!("force_tcp disabled, confirming the UDP path");
+        udp_liveness.on_udp_started();
+        send_udp_ping(udp_sender, udp_liveness, protobuf_audio).await;
     } else if let Some(crypto) = stored_crypto.as_ref() {
-        let client_nonce = crypto
-            .latest_encrypt_iv
-            .as_ref()
-            .map(<[u8; 16]>::as_slice)
-            .unwrap_or(&crypto.client_nonce);
         start_udp(
             &crypto.key,
-            client_nonce,
+            &crypto.client_nonce,
             &crypto.server_nonce,
-            crypto.latest_encrypt_iv.is_some(),
             udp_config,
             tcp_peer_addr,
             wq_sender,
@@ -1331,81 +1327,69 @@ async fn check_udp_liveness<H: EventHandler>(
     transport_stats: &Arc<OutboundTransportStats>,
     udp_liveness: &mut UdpLivenessState,
 ) {
-    if force_tcp {
-        return;
-    }
-    let Some(crypto) = stored_crypto.as_ref() else {
-        return;
-    };
-
-    if udp_sender.is_some() {
-        if udp_liveness.missed_udp_pings >= MAX_MISSED_UDP_PINGS {
-            warn!(
-                missed = udp_liveness.missed_udp_pings,
-                verified = udp_liveness.verified,
-                "UDP pings unanswered, switching audio to TCP tunnel fallback"
-            );
-            trigger_udp_fallback(
+    if udp_sender.is_none() {
+        // The socket could not be opened yet (for example no route to the server).
+        if let (false, Some(crypto)) = (force_tcp, stored_crypto.as_ref()) {
+            start_udp(
+                &crypto.key,
+                &crypto.client_nonce,
+                &crypto.server_nonce,
+                udp_config,
+                tcp_peer_addr,
+                wq_sender,
+                outbound_tx,
                 udp_sender,
                 udp_reader_task,
                 udp_resync_tx,
-                stored_crypto,
-                udp_liveness,
-                transport_stats,
-                handler,
-                None,
-            );
-            return;
-        }
-        if udp_liveness.missed_udp_pings == 2 {
-            if let Some(sender) = udp_sender.as_ref() {
-                let _ = outbound_tx.try_send(ControlMessage::CryptSetup(mumble_tcp::CryptSetup {
-                    key: None,
-                    client_nonce: Some(sender.crypt.encrypt_iv().to_vec()),
-                    server_nonce: None,
-                }));
-                let _ = outbound_tx.try_send(ControlMessage::CryptSetup(mumble_tcp::CryptSetup::default()));
-            }
-        }
-        if let Some(sender) = udp_sender.as_mut() {
-            let payload = crate::transport::udp::encode_udp_message_for(
-                &udp_ping_message(),
+                decrypt_stats,
                 protobuf_audio,
-            );
-            if let Err(e) = sender.send_raw(&payload).await {
-                warn!("UDP keepalive ping failed: {e}");
-            }
-            udp_liveness.missed_udp_pings += 1;
+                transport_stats,
+                udp_liveness,
+            )
+            .await;
         }
-    } else if udp_liveness
-        .reprobe_at
-        .is_some_and(|at| tokio::time::Instant::now() >= at)
-    {
-        info!("probing UDP recovery from TCP tunnel fallback");
-        let client_nonce = crypto
-            .latest_encrypt_iv
-            .as_ref()
-            .map(<[u8; 16]>::as_slice)
-            .unwrap_or(&crypto.client_nonce);
-        start_udp(
-            &crypto.key,
-            client_nonce,
-            &crypto.server_nonce,
-            crypto.latest_encrypt_iv.is_some(),
-            udp_config,
-            tcp_peer_addr,
-            wq_sender,
-            outbound_tx,
-            udp_sender,
-            udp_reader_task,
-            udp_resync_tx,
-            decrypt_stats,
-            protobuf_audio,
-            transport_stats,
-            udp_liveness,
-        )
-        .await;
+        return;
     }
+
+    if !force_tcp && udp_liveness.missed_udp_pings >= MAX_MISSED_UDP_PINGS && !udp_liveness.in_fallback {
+        warn!("UDP pings unanswered, switching audio to the TCP tunnel");
+        trigger_udp_fallback(udp_liveness, transport_stats, outbound_tx, protobuf_audio, handler);
+    } else if force_tcp || udp_liveness.in_fallback {
+        // Repeated because a UDP audio packet that was still in flight, or a
+        // full queue, would leave the server sending voice over UDP.
+        request_tunnelled_voice(outbound_tx, protobuf_audio);
+    }
+
+    // A nonce mismatch looks like a dead path.  Resynchronise both directions
+    // once per outage and then about once a minute.
+    if !force_tcp && udp_liveness.missed_udp_pings % RESYNC_EVERY_MISSED_PINGS == 2 {
+        if let Some(sender) = udp_sender.as_ref() {
+            let _ = outbound_tx.try_send(ControlMessage::CryptSetup(mumble_tcp::CryptSetup {
+                key: None,
+                client_nonce: Some(sender.crypt.encrypt_iv().to_vec()),
+                server_nonce: None,
+            }));
+            let _ = outbound_tx.try_send(ControlMessage::CryptSetup(mumble_tcp::CryptSetup::default()));
+        }
+    }
+    // Pings continue on TCP too: they keep the NAT mapping, and with it the
+    // address the server knows, alive.
+    send_udp_ping(udp_sender, udp_liveness, protobuf_audio).await;
+}
+
+async fn send_udp_ping(
+    udp_sender: &mut Option<UdpSender>,
+    udp_liveness: &mut UdpLivenessState,
+    protobuf_audio: bool,
+) {
+    let Some(sender) = udp_sender.as_mut() else {
+        return;
+    };
+    let payload = crate::transport::udp::encode_udp_message_for(&udp_ping_message(), protobuf_audio);
+    if let Err(e) = sender.send_raw(&payload).await {
+        debug!("UDP keepalive ping failed: {e}");
+    }
+    udp_liveness.on_ping_sent();
 }
 
 /// Initialize the encrypted UDP transport and spawn the reader task.
@@ -1414,7 +1398,6 @@ async fn start_udp(
     key: &[u8],
     client_nonce: &[u8],
     server_nonce: &[u8],
-    send_resync: bool,
     udp_config: &UdpConfig,
     tcp_peer_addr: Option<std::net::SocketAddr>,
     wq_sender: &WorkQueueSender,
@@ -1427,7 +1410,6 @@ async fn start_udp(
     transport_stats: &Arc<OutboundTransportStats>,
     udp_liveness: &mut UdpLivenessState,
 ) {
-
     // Initialize encrypt CryptState (for outbound audio)
     let mut encrypt_crypt = Ocb2CryptState::new();
     if let Err(e) = encrypt_crypt.set_key(key, client_nonce, server_nonce) {
@@ -1496,15 +1478,6 @@ async fn start_udp(
     });
     udp_liveness.on_udp_started();
 
-    if send_resync {
-        let _ = outbound_tx.try_send(ControlMessage::CryptSetup(mumble_tcp::CryptSetup {
-            key: None,
-            client_nonce: Some(client_nonce.to_vec()),
-            server_nonce: None,
-        }));
-        let _ = outbound_tx.try_send(ControlMessage::CryptSetup(mumble_tcp::CryptSetup::default()));
-    }
-
     // Send an initial encrypted UDP ping so the server discovers our
     // public UDP endpoint (NAT traversal).
     if let Some(sender) = udp_sender.as_mut() {
@@ -1517,6 +1490,7 @@ async fn start_udp(
         } else {
             debug!("sent initial UDP ping for NAT traversal");
         }
+        udp_liveness.on_ping_sent();
     }
 
     info!("UDP socket opened; awaiting UDP ping echo to confirm path");
@@ -1535,18 +1509,6 @@ fn udp_ping_message() -> UdpMessage {
     })
 }
 
-/// Background task: reads encrypted UDP datagrams, decrypts, decodes, and
-/// feeds them into the work queue.
-///
-/// Also recovers from OCB2 nonce desync in two ways:
-///   1. A `server_nonce_rx` channel delivers fresh decrypt nonces pushed
-///      by the control loop when the server sends a partial `CryptSetup`
-///      resync.  These are applied via `set_decrypt_iv`.
-///   2. When more than [`RESYNC_FAILURE_THRESHOLD`] consecutive packets
-///      fail to decrypt, the reader sends an empty `CryptSetup` to the
-///      server (rate-limited to one per [`RESYNC_REQUEST_COOLDOWN`]).
-///      The server replies with a partial `CryptSetup` carrying its
-///      current encrypt IV, which path #1 then applies.
 async fn await_optional_task(
     task: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> std::result::Result<(), tokio::task::JoinError> {
@@ -1594,6 +1556,18 @@ fn maybe_request_rx_resync(
     }
 }
 
+/// Background task: reads encrypted UDP datagrams, decrypts, decodes, and
+/// feeds them into the work queue.
+///
+/// Also recovers from OCB2 nonce desync in two ways:
+///   1. A `server_nonce_rx` channel delivers fresh decrypt nonces pushed
+///      by the control loop when the server sends a partial `CryptSetup`
+///      resync.  These are applied via `set_decrypt_iv`.
+///   2. When more than [`RESYNC_FAILURE_THRESHOLD`] consecutive packets
+///      fail to decrypt, the reader sends an empty `CryptSetup` to the
+///      server (rate-limited to one per [`RESYNC_REQUEST_COOLDOWN`]).
+///      The server replies with a partial `CryptSetup` carrying its
+///      current encrypt IV, which path #1 then applies.
 async fn udp_reader_loop(
     socket: Arc<UdpSocket>,
     mut crypt: Ocb2CryptState,
@@ -1633,15 +1607,14 @@ async fn udp_reader_loop(
             }
             recv = socket.recv(&mut buf) => {
                 match recv {
-                    Ok(n) if n > 0 => n,
-                    Ok(_) => {
-                        debug!("UDP socket closed");
-                        break;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Ok(n) => n,
                     Err(e) => {
-                        warn!("UDP read error: {e}");
-                        break;
+                        // UDP has no connection to lose: these are ICMP replies
+                        // or a network that is down right now.  Pause so that a
+                        // persistent error does not spin.
+                        debug!("UDP read error: {e}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
                     }
                 }
             }
@@ -1801,29 +1774,335 @@ mod tests {
     }
 
     #[test]
-    fn udp_liveness_verifies_and_falls_back_with_backoff() {
+    fn a_flapping_udp_path_needs_longer_proof_each_time() {
         let stats = OutboundTransportStats::default();
         let mut liveness = UdpLivenessState::default();
+        let t0 = tokio::time::Instant::now();
         liveness.on_udp_started();
-        assert!(!liveness.verified);
+        assert!(liveness.on_udp_pong(&stats, t0), "one echo is enough at login");
 
-        assert!(liveness.on_udp_received(&stats));
-        assert!(liveness.verified);
-        assert!(stats.udp_active.load(Ordering::Relaxed));
-        assert!(!stats.udp_fallback_active.load(Ordering::Relaxed));
-        assert!(!liveness.on_udp_received(&stats));
+        let mut pongs_until_recovery = |now: tokio::time::Instant| {
+            assert!(liveness.enter_fallback(&stats, now));
+            assert!(!liveness.enter_fallback(&stats, now), "counted once per outage");
+            (1..100).find(|_| {
+                liveness.on_ping_sent();
+                liveness.on_udp_pong(&stats, now)
+            })
+        };
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let proofs = [100, 110, 120, 130, 140].map(|secs| pongs_until_recovery(at(secs)).unwrap());
+        assert_eq!(proofs, [3, 6, 12, 24, 24]);
+        assert_eq!(pongs_until_recovery(at(300)), Some(3), "stable for a while: start over");
+        assert_eq!(stats.udp_fallbacks.load(Ordering::Relaxed), 6);
+        assert_eq!(stats.udp_recoveries.load(Ordering::Relaxed), 6);
+    }
 
+    #[test]
+    fn a_lost_ping_restarts_the_recovery_count() {
+        let stats = OutboundTransportStats::default();
+        let mut liveness = UdpLivenessState::default();
         let now = tokio::time::Instant::now();
-        assert!(liveness.enter_fallback(&stats, now, None));
+        assert!(liveness.enter_fallback(&stats, now));
+        for _ in 0..10 {
+            liveness.on_ping_sent();
+            assert!(!liveness.on_udp_pong(&stats, now));
+            liveness.on_ping_sent();
+            assert!(!liveness.on_udp_pong(&stats, now));
+            liveness.on_ping_sent(); // lost
+            liveness.on_ping_sent();
+            assert!(!liveness.on_udp_pong(&stats, now));
+            liveness.on_ping_sent(); // lost
+        }
         assert!(!liveness.verified);
-        assert!(!stats.udp_active.load(Ordering::Relaxed));
-        assert!(stats.udp_fallback_active.load(Ordering::Relaxed));
-        assert_eq!(stats.udp_fallbacks.load(Ordering::Relaxed), 1);
-        assert_eq!(liveness.backoff_idx, 1);
+    }
 
-        liveness.on_udp_started();
-        assert!(liveness.on_udp_received(&stats));
-        assert_eq!(stats.udp_recoveries.load(Ordering::Relaxed), 1);
-        assert_eq!(liveness.backoff_idx, 0);
+    // -- UDP path against a server that behaves like murmur ---------------
+
+    const KEY: [u8; 16] = [0x11; 16];
+    const CLIENT_NONCE: [u8; 16] = [0x22; 16];
+    const SERVER_NONCE: [u8; 16] = [0x33; 16];
+
+    /// UDP side of murmur (`Server::run`): the address of a client is learned
+    /// from its first packet that decrypts.  Packets from any other address
+    /// are dropped for the rest of the session.
+    struct FakeServer {
+        socket: UdpSocket,
+        crypt: Ocb2CryptState,
+        peer: Option<std::net::SocketAddr>,
+    }
+
+    impl FakeServer {
+        async fn bind(addr: std::net::SocketAddr) -> Self {
+            let mut crypt = Ocb2CryptState::new();
+            crypt.set_key(&KEY, &SERVER_NONCE, &CLIENT_NONCE).unwrap();
+            Self { socket: UdpSocket::bind(addr).await.unwrap(), crypt, peer: None }
+        }
+
+        async fn recv(&mut self) -> Option<UdpMessage> {
+            let mut buf = [0_u8; 1024];
+            let recv = self.socket.recv_from(&mut buf);
+            let (n, from) = tokio::time::timeout(Duration::from_millis(300), recv).await.ok()?.unwrap();
+            if self.peer.is_some_and(|peer| peer != from) {
+                return None;
+            }
+            let plain = self.crypt.decrypt(&buf[..n]).ok()?;
+            self.peer = Some(from);
+            crate::transport::udp::decode_udp_message(&plain).ok()
+        }
+
+        async fn send(&mut self, msg: &UdpMessage) {
+            let payload = crate::transport::udp::encode_udp_message_for(msg, true);
+            let packet = self.crypt.encrypt(&payload).unwrap();
+            let _ = self.socket.send_to(&packet, self.peer.expect("client address known")).await.unwrap();
+        }
+
+        /// Answer the next ping; false when none reached us.
+        async fn echo_ping(&mut self) -> bool {
+            match self.recv().await {
+                Some(ping @ UdpMessage::Ping(_)) => {
+                    self.send(&ping).await;
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    struct NoopHandler;
+    impl EventHandler for NoopHandler {}
+
+    /// The parts of the event loop that own the UDP path.
+    struct Client {
+        udp_config: UdpConfig,
+        server_addr: std::net::SocketAddr,
+        state: ServerState,
+        codec: Box<dyn FancyCodec>,
+        udp_sender: Option<UdpSender>,
+        udp_reader_task: Option<tokio::task::JoinHandle<()>>,
+        udp_resync_tx: Option<mpsc::Sender<Vec<u8>>>,
+        stored_crypto: Option<StoredCrypto>,
+        liveness: UdpLivenessState,
+        stats: Arc<OutboundTransportStats>,
+        force_tcp: bool,
+        outbound_tx: mpsc::Sender<ControlMessage>,
+        outbound_rx: mpsc::Receiver<ControlMessage>,
+        wq_sender: WorkQueueSender,
+        wq_receiver: work_queue::WorkQueueReceiver,
+    }
+
+    impl Client {
+        /// Connect and process the full `CryptSetup` the server sends at login.
+        async fn login(server_addr: std::net::SocketAddr) -> Self {
+            let (outbound_tx, outbound_rx) = mpsc::channel(64);
+            let (wq_sender, wq_receiver, _audio) = work_queue::create();
+            let mut client = Self {
+                udp_config: UdpConfig { server_port: server_addr.port(), ..Default::default() },
+                server_addr,
+                state: ServerState::new(),
+                codec: Box::new(fancy_codec::LegacyCodec),
+                udp_sender: None,
+                udp_reader_task: None,
+                udp_resync_tx: None,
+                stored_crypto: None,
+                liveness: UdpLivenessState::default(),
+                stats: Arc::default(),
+                force_tcp: false,
+                outbound_tx,
+                outbound_rx,
+                wq_sender,
+                wq_receiver,
+            };
+            client
+                .handle(ServerMessage::Control(ControlMessage::CryptSetup(mumble_tcp::CryptSetup {
+                    key: Some(KEY.to_vec()),
+                    client_nonce: Some(CLIENT_NONCE.to_vec()),
+                    server_nonce: Some(SERVER_NONCE.to_vec()),
+                })))
+                .await;
+            client
+        }
+
+        async fn handle(&mut self, msg: ServerMessage) {
+            let decrypt_stats = self.state.decrypt_stats.clone();
+            let mut ctx = EventLoopCtx {
+                handler: &mut NoopHandler,
+                state: &mut self.state,
+                outbound_tx: &self.outbound_tx,
+                codec: &mut self.codec,
+                udp_sender: &mut self.udp_sender,
+                udp_reader_task: &mut self.udp_reader_task,
+                udp_resync_tx: &mut self.udp_resync_tx,
+                stored_crypto: &mut self.stored_crypto,
+                decrypt_stats,
+                udp_config: &self.udp_config,
+                tcp_peer_addr: Some(self.server_addr),
+                wq_sender: &self.wq_sender,
+                force_tcp: self.force_tcp,
+                transport_stats: &self.stats,
+                udp_liveness: &mut self.liveness,
+            };
+            let _ = ctx.handle_server_message(msg).await;
+        }
+
+        /// Handle everything the UDP reader received within a short time.
+        async fn receive(&mut self) {
+            while let Ok(item) =
+                tokio::time::timeout(Duration::from_millis(100), self.wq_receiver.recv()).await
+            {
+                if let WorkItem::ServerMessage(msg) = item {
+                    self.handle(msg).await;
+                }
+            }
+        }
+
+        /// One tick of the liveness timer.
+        async fn tick(&mut self) {
+            check_udp_liveness(
+                self.force_tcp,
+                &mut self.stored_crypto,
+                &self.udp_config,
+                Some(self.server_addr),
+                &self.wq_sender,
+                &self.outbound_tx,
+                &mut self.udp_sender,
+                &mut self.udp_reader_task,
+                &mut self.udp_resync_tx,
+                &self.state.decrypt_stats,
+                &mut NoopHandler,
+                true,
+                &self.stats,
+                &mut self.liveness,
+            )
+            .await;
+        }
+
+        async fn set_force_tcp(&mut self, force: bool) {
+            self.force_tcp = force;
+            handle_force_tcp_change(
+                force,
+                &mut self.stored_crypto,
+                &self.udp_config,
+                Some(self.server_addr),
+                &self.wq_sender,
+                &mut self.udp_sender,
+                &mut self.udp_reader_task,
+                &mut self.udp_resync_tx,
+                &self.outbound_tx,
+                &self.state.decrypt_stats,
+                &mut NoopHandler,
+                true,
+                &self.stats,
+                &mut self.liveness,
+            )
+            .await;
+        }
+
+        /// UDPTunnel messages queued for the server.  Any of them makes murmur
+        /// switch the voice it sends us from UDP to the TCP tunnel.
+        fn tunnelled(&mut self) -> usize {
+            let mut count = 0;
+            while let Ok(msg) = self.outbound_rx.try_recv() {
+                count += usize::from(matches!(msg, ControlMessage::UdpTunnel(ref data) if data.len() >= 2));
+            }
+            count
+        }
+
+        fn in_fallback(&self) -> bool {
+            self.stats.udp_fallback_active.load(Ordering::Relaxed)
+        }
+    }
+
+    async fn connected_pair() -> (FakeServer, Client) {
+        let mut server = FakeServer::bind("127.0.0.1:0".parse().unwrap()).await;
+        let mut client = Client::login(server.socket.local_addr().unwrap()).await;
+        assert!(server.echo_ping().await, "login sends a first ping");
+        client.receive().await;
+        assert!(client.liveness.verified, "UDP path must be confirmed by the echo");
+        assert_eq!(client.tunnelled(), 0);
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn listener_keeps_hearing_others_after_a_fallback() {
+        let (mut server, mut client) = connected_pair().await;
+        for _ in 0..6 {
+            client.tick().await;
+            let _ = server.recv().await; // pings are lost: no echo
+        }
+        assert!(client.in_fallback());
+        assert!(client.tunnelled() > 0, "the server must be told to stop sending voice over UDP");
+    }
+
+    #[tokio::test]
+    async fn udp_recovers_after_a_fallback() {
+        let (mut server, mut client) = connected_pair().await;
+        for _ in 0..6 {
+            client.tick().await;
+            let _ = server.recv().await;
+        }
+        assert!(client.in_fallback());
+
+        for _ in 0..RECOVERY_PONGS {
+            client.tick().await;
+            let _ = server.echo_ping().await;
+            client.receive().await;
+        }
+        assert!(client.liveness.verified, "UDP works again but the client stays on TCP");
+        assert!(!client.in_fallback());
+        assert_eq!(client.stats.udp_recoveries.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn voice_from_others_does_not_hide_a_dead_uplink() {
+        let (mut server, mut client) = connected_pair().await;
+        let voice = UdpMessage::Audio(crate::proto::mumble_udp::Audio {
+            sender_session: 7,
+            opus_data: vec![1, 2, 3],
+            ..Default::default()
+        });
+        for _ in 0..6 {
+            client.tick().await;
+            // Our packets no longer reach the server, its packets still reach us.
+            server.send(&voice).await;
+            client.receive().await;
+        }
+        assert!(client.in_fallback(), "I hear them, they do not hear me");
+    }
+
+    #[tokio::test]
+    async fn switching_force_tcp_on_and_off_returns_to_udp() {
+        let (mut server, mut client) = connected_pair().await;
+        client.set_force_tcp(true).await;
+        assert!(!client.liveness.verified);
+        assert!(client.tunnelled() > 0, "the server must be told to stop sending voice over UDP");
+
+        client.set_force_tcp(false).await;
+        for _ in 0..3 {
+            let _ = server.echo_ping().await;
+            client.receive().await;
+            client.tick().await;
+        }
+        assert!(client.liveness.verified, "the server only accepts the address it learned first");
+    }
+
+    #[tokio::test]
+    async fn icmp_errors_do_not_end_the_udp_path() {
+        // Reserve a port, then close it so packets are answered with ICMP port unreachable.
+        let addr = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let mut client = Client::login(addr).await;
+        for _ in 0..2 {
+            client.tick().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(client.udp_reader_task.as_ref().is_some_and(|task| !task.is_finished()));
+
+        // The server comes up on the same port.
+        let mut server = FakeServer::bind(addr).await;
+        for _ in 0..4 {
+            client.tick().await;
+            let _ = server.echo_ping().await;
+            client.receive().await;
+        }
+        assert!(client.liveness.verified);
     }
 }
