@@ -197,6 +197,12 @@ pub(crate) fn default_output_device_name() -> Option<String> {
         .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
 }
 
+/// Android routes audio itself, so there is no default device to follow.
+#[cfg(target_os = "android")]
+pub(crate) fn default_output_device_name() -> Option<String> {
+    None
+}
+
 /// Streaming linear mono resampler used when an input device does not
 /// open at 48 kHz (e.g. 16 kHz Bluetooth HFP or 44.1 kHz USB mics).
 #[cfg(not(target_os = "android"))]
