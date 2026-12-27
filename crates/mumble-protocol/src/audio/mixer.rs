@@ -173,7 +173,12 @@ impl AudioMixer {
         // length in 10 ms units, so a later one means audio was lost.
         // Without filling the gap the timeline collapses and playback
         // underruns by the length of every lost packet.
-        let missing = missing_units(speaker.expected_next_seq, packet.sequence);
+        // Whole packets get lost, so a shorter gap is only a sender whose
+        // counter does not match its audio exactly.
+        let packet_units = speaker.last_packet_samples as u64 / SAMPLES_PER_SEQ_UNIT;
+        let missing = Some(missing_units(speaker.expected_next_seq, packet.sequence))
+            .filter(|&units| units >= packet_units)
+            .unwrap_or(0);
         let concealed = missing.min(MAX_CONCEALED_UNITS);
         let silence_units = missing - concealed;
         // A nearly full buffer has no gap to fill; concealing there would
@@ -1369,6 +1374,20 @@ mod tests {
             let concealed = &audio[3 * packet_samples..3 * packet_samples + 480];
             assert!(rms(concealed) > 0.1, "a loss must not sound like a dropout ({packet_samples})");
         }
+    }
+
+    #[test]
+    fn a_gap_shorter_than_a_packet_is_not_a_loss() {
+        let mut packets = tone_packets(960, 6);
+        // A sender that derives its counter from the clock, off by 10 ms now and then.
+        packets.iter_mut().skip(2).for_each(|p| p.sequence += 1);
+        packets.iter_mut().skip(4).for_each(|p| p.sequence += 1);
+        let bufs = make_buffers();
+        let mut mixer = AudioMixer::new(bufs.clone(), AudioFormat::MONO_48KHZ_F32);
+        for packet in &packets {
+            mixer.feed(1, packet).unwrap();
+        }
+        assert_eq!(bufs.lock().unwrap()[&1].len(), 6 * 960);
     }
 
     #[test]

@@ -370,6 +370,9 @@ impl AppState {
     ) -> Result<(), String> {
         use crate::state::types::VoiceState;
 
+        // A push-to-talk press that is still opening the microphone would
+        // otherwise finish on the server we are leaving and stay open there.
+        let _transition = self.voice_transition.lock().await;
         let prev_arc = self.inner.snapshot();
         let target_arc = self
             .registry
@@ -387,6 +390,7 @@ impl AppState {
             .unwrap_or_default();
 
         if prev_voice != VoiceState::Inactive {
+            self.stop_outbound().await;
             self.stop_audio_on(&prev_arc);
             if let Ok(mut s) = prev_arc.lock() {
                 s.audio.voice_state = VoiceState::Inactive;
@@ -398,12 +402,12 @@ impl AppState {
         match prev_voice {
             VoiceState::Inactive => {}
             VoiceState::Active => {
-                if let Err(e) = self.enable_voice().await {
+                if let Err(e) = self.enable_voice_locked().await {
                     tracing::warn!("voice migration: enable_voice on new active failed: {e}");
                 }
             }
             VoiceState::Muted => {
-                if let Err(e) = self.enable_voice_muted().await {
+                if let Err(e) = self.enable_voice_muted_locked().await {
                     tracing::warn!(
                         "voice migration: enable_voice_muted on new active failed: {e}"
                     );
@@ -543,6 +547,22 @@ mod tests {
         state.switch_active_with_voice(id).await.expect("ok");
         let next = state.inner.snapshot();
         assert!(Arc::ptr_eq(&prev, &next));
+    }
+
+    #[tokio::test]
+    async fn switching_servers_waits_for_a_running_voice_transition() {
+        let state = AppState::new();
+        let a = register_idle_session(&state);
+        let b = register_idle_session(&state);
+        state.switch_active_to(a).expect("switch");
+
+        let opening_microphone = state.voice_transition.lock().await;
+        let switch = state.switch_active_with_voice(b);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), switch).await.is_err());
+        assert_eq!(state.registry.active_id(), Some(a));
+        drop(opening_microphone);
+        state.switch_active_with_voice(b).await.expect("switch");
+        assert_eq!(state.registry.active_id(), Some(b));
     }
 
     #[tokio::test]

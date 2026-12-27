@@ -4,6 +4,7 @@
 //! connecting, framing, and sending/receiving [`ControlMessage`]s.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -66,7 +67,7 @@ impl TcpTransport {
         // Bound the TCP connect: an unreachable host would otherwise hang on the
         // OS default (tens of seconds), stalling automatic reconnect retries.
         let tcp_stream = match tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            Duration::from_secs(10),
             TcpStream::connect(&addr),
         )
         .await
@@ -186,12 +187,33 @@ impl std::fmt::Debug for TcpWriter {
 impl TcpWriter {
     /// Send a single control message over the TCP transport.
     pub async fn send(&mut self, msg: &ControlMessage) -> Result<()> {
-        let frame = codec::encode(msg)?;
-        self.writer.write_all(&frame).await?;
-        self.writer.flush().await?;
+        write_with_progress(&mut self.writer, &codec::encode(msg)?, WRITE_STALL_TIMEOUT).await?;
         trace!("sent TCP message");
         Ok(())
     }
+}
+
+/// How long the connection may accept no data before it counts as dead.
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Write `data`, failing when the connection makes no progress for `stall`.
+///
+/// On a half-open connection a write blocks once the socket buffer is full.
+/// The queue behind it then fills up and blocks the event loop, including the
+/// watchdog that is supposed to notice.  The limit applies to each chunk, so a
+/// large message on a slow uplink is not cut off.
+async fn write_with_progress(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    data: &[u8],
+    stall: Duration,
+) -> Result<()> {
+    const CHUNK: usize = 16 * 1024;
+    let stalled = |_| Error::Io(std::io::Error::from(std::io::ErrorKind::TimedOut));
+    for chunk in data.chunks(CHUNK) {
+        tokio::time::timeout(stall, writer.write_all(chunk)).await.map_err(stalled)??;
+    }
+    tokio::time::timeout(stall, writer.flush()).await.map_err(stalled)??;
+    Ok(())
 }
 
 // -- TLS configuration ---------------------------------------------
@@ -273,5 +295,37 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unwrap is acceptable in test code")]
+mod tests {
+    use super::*;
+
+    const STALL: Duration = Duration::from_millis(100);
+
+    #[tokio::test]
+    async fn a_connection_that_accepts_nothing_fails_instead_of_blocking() {
+        let (mut writer, _peer_that_never_reads) = tokio::io::duplex(1024);
+        let result = write_with_progress(&mut writer, &[0; 64 * 1024], STALL).await;
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn a_large_message_on_a_slow_connection_is_delivered() {
+        let message = vec![7; 160 * 1024];
+        let (mut writer, mut peer) = tokio::io::duplex(1024);
+        let reader = tokio::spawn(async move {
+            let mut received = vec![0; 160 * 1024];
+            for part in received.chunks_mut(8 * 1024) {
+                tokio::time::sleep(STALL / 5).await;
+                let _ = peer.read_exact(part).await.unwrap();
+            }
+            received
+        });
+        // Takes four times longer than the stall limit in total.
+        write_with_progress(&mut writer, &message, STALL).await.unwrap();
+        assert_eq!(reader.await.unwrap(), message);
     }
 }

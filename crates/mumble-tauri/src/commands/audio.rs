@@ -135,7 +135,7 @@ pub(crate) async fn set_audio_settings(
     }
     // A broken microphone must not keep the output device from changing.
     let outbound = if needs_outbound { state.restart_outbound().await } else { Ok(()) };
-    let inbound = if needs_inbound { state.restart_inbound().await } else { Ok(()) };
+    let inbound = if needs_inbound { state.restart_inbound() } else { Ok(()) };
     outbound.and(inbound)
 }
 

@@ -515,19 +515,9 @@ async fn tcp_writer_loop(
     mut outbound_rx: mpsc::Receiver<ControlMessage>,
 ) {
     while let Some(msg) = outbound_rx.recv().await {
-        // On a half-open connection the write blocks once the socket buffer is
-        // full.  The queue behind it then fills up and blocks the event loop,
-        // including the watchdog that is supposed to notice.
-        match tokio::time::timeout(TCP_SEND_TIMEOUT, tcp_writer.send(&msg)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                error!("failed to send TCP message: {e}");
-                break;
-            }
-            Err(_) => {
-                error!("TCP send blocked for {TCP_SEND_TIMEOUT:?}, closing the connection");
-                break;
-            }
+        if let Err(e) = tcp_writer.send(&msg).await {
+            error!("failed to send TCP message: {e}");
+            break;
         }
     }
 }
@@ -944,7 +934,6 @@ impl UdpSender {
 }
 
 const TCP_RECV_TIMEOUT: Duration = Duration::from_secs(30);
-const TCP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the UDP path is probed with a ping.
 const UDP_PING_INTERVAL: Duration = Duration::from_secs(2);
 /// Unanswered pings before audio moves to the TCP tunnel.
@@ -1359,9 +1348,11 @@ async fn check_udp_liveness<H: EventHandler>(
                 udp_liveness,
             )
             .await;
-            if udp_sender.is_none() {
-                trigger_udp_fallback(udp_liveness, transport_stats, outbound_tx, protobuf_audio, handler);
-            }
+        }
+        if udp_sender.is_none() && !force_tcp {
+            trigger_udp_fallback(udp_liveness, transport_stats, outbound_tx, protobuf_audio, handler);
+            // Repeated for the same reason as below.
+            request_tunnelled_voice(outbound_tx, protobuf_audio);
         }
         return;
     }

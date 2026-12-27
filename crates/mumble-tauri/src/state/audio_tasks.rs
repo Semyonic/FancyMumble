@@ -314,8 +314,9 @@ fn attempt_capture_recovery(
             Ok(()) => {
                 tracker.c.capture_restarts += 1;
                 tracker.capture_error = None;
-                tracker.last_frame_at = now;
-                tracker.healthy_since = Some(now);
+                // Not `now`: opening a Bluetooth microphone can take seconds.
+                tracker.last_frame_at = Instant::now();
+                tracker.healthy_since = Some(tracker.last_frame_at);
                 tracker.push_event(
                     "capture_restarted",
                     format!("Microphone restarted (attempt {attempt})"),
