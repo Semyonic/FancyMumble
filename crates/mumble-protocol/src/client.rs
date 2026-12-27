@@ -2090,8 +2090,9 @@ mod tests {
     async fn udp_starts_later_when_the_socket_cannot_be_opened_at_login() {
         let mut server = FakeServer::bind("127.0.0.1:0".parse().unwrap()).await;
         let reachable = server.socket.local_addr().unwrap();
-        // Port 0 is never a valid destination, so opening the path fails.
-        let mut client = Client::login("127.0.0.1:0".parse().unwrap()).await;
+        // Every OS refuses to connect a socket to the broadcast address unless
+        // broadcasting was enabled on it, so opening the path fails.
+        let mut client = Client::login("255.255.255.255:9".parse().unwrap()).await;
         assert!(client.udp_sender.is_none());
         client.tick().await;
         assert!(client.in_fallback(), "the user must see that audio runs over TCP");
