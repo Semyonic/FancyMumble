@@ -161,6 +161,9 @@ describe("audio settings", () => {
     act(() => result.current.patch({ output_volume: 0.4 }));
     await pass(400);
     expect(result.current.error).toContain("device busy");
+    act(() => result.current.patch({ selected_device: "Other Mic" }));
+    await pass(0);
+    expect(result.current.error).toContain("device busy");
     await choose(null);
     expect(result.current.error).toBeNull();
 

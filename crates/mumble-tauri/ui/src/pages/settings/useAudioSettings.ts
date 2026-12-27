@@ -32,7 +32,7 @@ const APPLY_DELAY_MS = 400;
 /** The audio settings in use; changes are applied and saved by themselves. */
 export function useAudioSettings() {
   const [settings, setSettings] = useState<AudioSettings>(DEFAULT_AUDIO);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ of: "input" | "output"; text: string } | null>(null);
   /** What the backend uses; null until loaded. */
   const applied = useRef<AudioSettings | null>(null);
   const pendingApply = useRef<(() => void) | null>(null);
@@ -45,23 +45,25 @@ export function useAudioSettings() {
         applied.current = current;
         setSettings(current);
       })
-      .catch((e) => setError(String(e)));
+      .catch((e) => setError({ of: "input", text: String(e) }));
   }, []);
 
   useEffect(() => {
     const previous = applied.current;
     if (!previous || previous === settings) return;
 
-    const deviceChanged =
-      previous.selected_device !== settings.selected_device ||
-      previous.selected_output_device !== settings.selected_output_device;
+    const outputChanged = previous.selected_output_device !== settings.selected_output_device;
+    const inputChanged = previous.selected_device !== settings.selected_device;
     const apply = () => {
       pendingApply.current = null;
       applied.current = settings;
       invoke("set_audio_settings", { settings }).then(
-        // Moving a slider does not make a broken device work.
-        () => { if (deviceChanged) setError(null); },
-        (e) => setError(String(e)),
+        // Only another device of the same kind makes up for a broken one.
+        () => setError((shown) => {
+          const replaced = shown?.of === "output" ? outputChanged : inputChanged;
+          return replaced ? null : shown;
+        }),
+        (e) => setError({ of: outputChanged ? "output" : "input", text: String(e) }),
       );
       saveAudioSettings(settings).catch((e) =>
         console.error("Save audio settings error:", e),
@@ -69,13 +71,15 @@ export function useAudioSettings() {
     };
     pendingApply.current = apply;
 
-    const timer = setTimeout(apply, deviceChanged ? 0 : APPLY_DELAY_MS);
+    const timer = setTimeout(apply, outputChanged || inputChanged ? 0 : APPLY_DELAY_MS);
     return () => clearTimeout(timer);
   }, [settings]);
 
   // The backend keeps trying a device that did not open.
   useEffect(() => {
-    const unlisten = listen(TauriEvent.AudioOutputOpened, () => setError(null));
+    const unlisten = listen(TauriEvent.AudioOutputOpened, () =>
+      setError((shown) => (shown?.of === "output" ? null : shown)),
+    );
     return () => {
       void unlisten.then((stop) => stop());
     };
@@ -88,5 +92,5 @@ export function useAudioSettings() {
     setSettings((prev) => ({ ...prev, ...change }));
   }, []);
 
-  return { settings, patch, error };
+  return { settings, patch, error: error?.text ?? null };
 }

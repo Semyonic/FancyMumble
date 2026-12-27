@@ -379,6 +379,8 @@ export function CalibrationPanel({
   const tFn = t as TFn;
   const [testing, setTesting] = useState(false);
   const testingRef = useRef(false);
+  /** Counts clicks, to ignore a slow start that was overtaken by a later one. */
+  const attemptRef = useRef(0);
   const amplitudeRef = useRef({ rms: 0, peak: 0 });
   const [ampTick, setAmpTick] = useState(0);
   const rafHandle = useRef(0);
@@ -418,6 +420,7 @@ export function CalibrationPanel({
   speechThresholdRef.current = speechThreshold(settings.vad_threshold);
 
   const toggleTest = useCallback(async () => {
+    const attempt = ++attemptRef.current;
     if (testingRef.current) {
       testingRef.current = false;
       await invoke("stop_mic_test").catch(() => {});
@@ -430,9 +433,9 @@ export function CalibrationPanel({
       testingRef.current = true;
       try {
         await invoke("start_mic_test");
-        setTesting(testingRef.current);
+        if (attempt === attemptRef.current) setTesting(true);
       } catch (e) {
-        testingRef.current = false;
+        if (attempt === attemptRef.current) testingRef.current = false;
         console.error("Mic test failed:", e);
       }
     }

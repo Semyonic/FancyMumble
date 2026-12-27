@@ -433,8 +433,8 @@ mod voice_pipeline {
 
         /// Move playback to the output device from the current settings.
         ///
-        /// When the device cannot be opened the old one keeps playing and the
-        /// watchdog keeps retrying.  Does not take `voice_transition`: opening
+        /// When the device cannot be opened the old one keeps playing (except on
+        /// Linux) and the watchdog keeps retrying.  Does not take `voice_transition`: opening
         /// a Bluetooth output can take seconds, and mute must not wait for it.
         pub async fn restart_inbound(&self) -> Result<(), String> {
             info!("restart_inbound: changing the output device");
@@ -773,11 +773,19 @@ mod voice_pipeline {
         /// noise floor (post-AGC) is used to auto-adjust `vad_threshold`.
         pub fn start_mic_test(&self) -> Result<(), String> {
             let session = self.inner.clone_arc();
-            let (run, audio_settings) = {
-                let mut state = session.lock().map_err(|e| e.to_string())?;
-                (state.audio.mic_test.begin(), state.audio.settings.clone())
-            };
+            let run = session.lock().map_err(|e| e.to_string())?.audio.mic_test.begin();
+            let opened = self.open_mic_test(&session, run);
+            let failed = opened.is_err()
+                && session.lock().is_ok_and(|mut state| state.audio.mic_test.failed(run));
+            if failed { opened } else { Ok(()) }
+        }
 
+        fn open_mic_test(
+            &self,
+            session: &Arc<std::sync::Mutex<crate::state::SharedState>>,
+            run: u64,
+        ) -> Result<(), String> {
+            let audio_settings = session.lock().map_err(|e| e.to_string())?.audio.settings.clone();
             let input_vol = Arc::new(AtomicU32::new(audio_settings.input_volume.to_bits()));
 
             let mut capture = PlatformAudioFactory::create_capture(
@@ -794,7 +802,7 @@ mod voice_pipeline {
 
             let app = self.app_handle().ok_or("No app handle")?;
             let auto_sensitivity = audio_settings.auto_input_sensitivity;
-            let inner = Arc::clone(&session);
+            let inner = Arc::clone(session);
 
             let handle = tauri::async_runtime::spawn(async move {
                 mic_test_loop(capture, app, auto_sensitivity, inner, agc_filter).await;
@@ -804,14 +812,18 @@ mod voice_pipeline {
             Ok(())
         }
 
-        /// Move the mic test, if one is on, to the microphone from the current settings.
+        /// Move the mic test, if one is on, to the microphone from the current
+        /// settings.  It stays on if that fails, for the next one to be tried.
         pub fn restart_mic_test(&self) -> Result<(), String> {
-            let wanted = self
-                .inner
-                .snapshot()
-                .lock()
-                .is_ok_and(|state| state.audio.mic_test.is_wanted());
-            if wanted { self.start_mic_test() } else { Ok(()) }
+            let session = self.inner.clone_arc();
+            let run = {
+                let mut state = session.lock().map_err(|e| e.to_string())?;
+                if !state.audio.mic_test.is_wanted() {
+                    return Ok(());
+                }
+                state.audio.mic_test.begin()
+            };
+            self.open_mic_test(&session, run)
         }
 
         /// Stop the mic test.

@@ -88,6 +88,16 @@ impl MicTest {
         }
     }
 
+    /// Give up test `run`.  Returns `false` if it was stopped or replaced
+    /// meanwhile, so that its failure does not matter any more.
+    pub(super) fn failed(&mut self, run: u64) -> bool {
+        let current = self.run == run;
+        if current {
+            self.wanted = false;
+        }
+        current
+    }
+
     pub(super) fn stop(&mut self) {
         self.wanted = false;
         self.run += 1;
@@ -809,6 +819,16 @@ mod tests {
         assert!(new_gone.try_recv().is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Empty));
         test.stop();
         assert!(new_gone.await.is_err());
+    }
+
+    #[test]
+    fn a_late_failure_does_not_end_the_newer_mic_test() {
+        let mut test = MicTest::default();
+        let (first, second) = (test.begin(), test.begin());
+        assert!(!test.failed(first));
+        assert!(test.is_wanted());
+        assert!(test.failed(second));
+        assert!(!test.is_wanted());
     }
 
     #[test]
