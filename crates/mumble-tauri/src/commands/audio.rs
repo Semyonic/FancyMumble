@@ -126,12 +126,6 @@ pub(crate) async fn set_audio_settings(
         .set_audio_settings(settings)
         .unwrap_or((false, false, false));
 
-    if needs_outbound {
-        state.restart_outbound()?;
-    }
-    if needs_inbound {
-        state.restart_inbound()?;
-    }
     if force_tcp_changed {
         if let Ok(inner) = state.inner.snapshot().lock() {
             if let Some(ref handle) = inner.conn.client_handle {
@@ -139,8 +133,10 @@ pub(crate) async fn set_audio_settings(
             }
         }
     }
-
-    Ok(())
+    // A broken microphone must not keep the output device from changing.
+    let outbound = if needs_outbound { state.restart_outbound().await } else { Ok(()) };
+    let inbound = if needs_inbound { state.restart_inbound().await } else { Ok(()) };
+    outbound.and(inbound)
 }
 
 /// Switch the desktop audio backend at runtime.
@@ -181,7 +177,7 @@ pub(crate) async fn restart_outbound_audio(state: tauri::State<'_, AppState>) ->
     if state.voice_state() != VoiceState::Active {
         return Err("Voice is not active".into());
     }
-    state.restart_outbound()
+    state.restart_outbound().await
 }
 
 /// Trigger an immediate TCP Ping to refresh server UDP receipt statistics.

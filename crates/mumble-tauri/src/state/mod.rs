@@ -99,6 +99,8 @@ pub(super) struct AudioPipelineState {
     pub inbound_watchdog_handle: Option<tokio::task::JoinHandle<()>>,
     pub playback_restarts: Arc<AtomicU32>,
     pub outbound_task_handle: Option<tokio::task::JoinHandle<()>>,
+    /// Asks the outbound task to send the end of the speech and exit.
+    pub outbound_stop: Arc<AtomicBool>,
     pub input_volume_handle: Option<Arc<AtomicU32>>,
     pub output_volume_handle: Option<Arc<AtomicU32>>,
     pub speaker_volumes: SpeakerVolumes,
@@ -259,6 +261,10 @@ pub struct AppState {
     /// disconnected view instead of failing.
     default_inner: Arc<Mutex<SharedState>>,
     app_handle: Mutex<Option<AppHandle>>,
+    /// Serializes mute, deafen, push-to-talk and device restarts.  Commands
+    /// run concurrently; two overlapping starts would leave a microphone
+    /// task behind that mute can no longer stop.
+    voice_transition: tokio::sync::Mutex<()>,
     start_time: Instant,
     http_client: reqwest::Client,
     pub(super) upload_cancels: Mutex<HashMap<String, CancellationToken>>,
@@ -304,6 +310,7 @@ impl AppState {
             inner: shared_handle::SharedHandle::new(Arc::clone(&default_inner)),
             default_inner,
             app_handle: Mutex::new(None),
+            voice_transition: tokio::sync::Mutex::new(()),
             start_time: Instant::now(),
             http_client: file_server::new_http_client(),
             upload_cancels: Mutex::new(HashMap::new()),

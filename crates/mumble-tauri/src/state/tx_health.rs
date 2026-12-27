@@ -17,6 +17,11 @@ pub(super) const HEALTH_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const STALL_THRESHOLD: Duration = Duration::from_millis(3_500);
 const HEALTHY_RESET_AGE: Duration = Duration::from_secs(5);
 const PROBE_COOLDOWN: Duration = Duration::from_secs(3);
+/// Audio packets sent between two server reports before they are compared.
+const MIN_PACKETS_TO_JUDGE: u64 = 25;
+/// Consecutive server reports with most packets missing before the alarm.
+/// One report can be off by the packets still in flight.
+const BAD_REPORTS_BEFORE_ALARM: u32 = 2;
 const SPEECH_RAW_RMS_FLOOR: f32 = 0.015;
 
 /// Wait before reopening the microphone after `failed_attempts` tries.
@@ -104,8 +109,11 @@ pub(super) struct TrackerCounters {
     pub last_dropped_seen: u64,
     pub capture_restarts: u32,
     pub recovery_attempts: u32,
-    pub udp_sent_at_last_ack: u64,
-    pub last_server_udp_good: u32,
+    /// `udp_audio_sent` and `server_udp_good` when they were last compared.
+    pub judged_sent: u64,
+    pub judged_good: u32,
+    pub judged_replies: u64,
+    pub bad_reports: u32,
     pub last_seen_resyncs_sent: u64,
     pub last_udp_fallbacks: u64,
     pub last_udp_recoveries: u64,
@@ -126,7 +134,6 @@ pub(super) struct TxHealthTracker {
     pub capture_error: Option<String>,
     pub healthy_since: Option<Instant>,
     pub recent_events: VecDeque<TxHealthEvent>,
-    pub probe_pending: Option<(u64, u32)>,
     pub last_probe_sent_at: Option<Instant>,
     pub last_status: TxHealthStatus,
     pub frame_duration_ms: u64,
@@ -145,7 +152,6 @@ impl TxHealthTracker {
             capture_error: None,
             healthy_since: None,
             recent_events: VecDeque::with_capacity(MAX_RECENT_EVENTS),
-            probe_pending: None,
             last_probe_sent_at: None,
             last_status: TxHealthStatus::Standby,
             frame_duration_ms: u64::from(frame_duration_ms.max(10)),
@@ -167,9 +173,15 @@ impl TxHealthTracker {
         self.c.last_udp_fallbacks = snap.udp_fallbacks;
         self.c.last_udp_recoveries = snap.udp_recoveries;
         self.c.last_rx_resyncs_requested = snap.rx_resyncs_requested;
-        self.c.udp_sent_at_last_ack = snap.udp_audio_sent;
-        self.c.last_server_udp_good = snap.server_udp_good;
+        self.restart_server_comparison(snap);
         self
+    }
+
+    /// Compare server reports from this point on.
+    fn restart_server_comparison(&mut self, snap: &TransportSnapshot) {
+        self.c.judged_sent = snap.udp_audio_sent;
+        self.c.judged_good = snap.server_udp_good;
+        self.c.judged_replies = snap.server_ping_replies;
     }
 
     pub fn push_event(&mut self, kind: &str, detail: impl Into<String>) {
@@ -293,48 +305,51 @@ impl TxHealthTracker {
         }
         if !stats.udp_active {
             self.c.server_not_receiving = false;
-            self.probe_pending = None;
-            self.c.udp_sent_at_last_ack = stats.udp_audio_sent;
-            self.c.last_server_udp_good = stats.server_udp_good;
+            self.c.bad_reports = 0;
+            self.restart_server_comparison(stats);
             return ProbeAction::Idle;
         }
-        if stats.server_udp_good > self.c.last_server_udp_good {
-            self.c.server_not_receiving = false;
-            self.probe_pending = None;
-            self.c.last_server_udp_good = stats.server_udp_good;
-            self.c.udp_sent_at_last_ack = stats.udp_audio_sent;
-            return ProbeAction::Idle;
-        }
-        if let Some((sent_at_replies, sent_at_good)) = self.probe_pending {
-            if stats.server_ping_replies > sent_at_replies {
-                self.probe_pending = None;
-                self.mark_unacked_if_unchanged(stats.server_udp_good, sent_at_good);
-            }
-            return ProbeAction::Idle;
-        }
-        let unacked = stats.udp_audio_sent.saturating_sub(self.c.udp_sent_at_last_ack);
+        self.judge_server_report(stats);
+
+        let unjudged = stats.udp_audio_sent.saturating_sub(self.c.judged_sent);
         let cooldown_ok = self
             .last_probe_sent_at
             .is_none_or(|t| now.duration_since(t) >= PROBE_COOLDOWN);
-        if unacked >= 25 && cooldown_ok {
-            self.probe_pending = Some((stats.server_ping_replies, stats.server_udp_good));
+        if unjudged >= MIN_PACKETS_TO_JUDGE && cooldown_ok {
             self.last_probe_sent_at = Some(now);
             return ProbeAction::SendPing;
         }
         ProbeAction::Idle
     }
 
-    fn mark_unacked_if_unchanged(&mut self, current_good: u32, sent_at_good: u32) {
-        if current_good != sent_at_good {
+    /// Check whether the audio we sent since the last comparison arrived.
+    ///
+    /// The server counts our UDP pings too, so any increase is not enough:
+    /// pings can get through while most of the audio is lost.
+    fn judge_server_report(&mut self, stats: &TransportSnapshot) {
+        // A server that never reports received packets does not support this.
+        if stats.server_ping_replies <= self.c.judged_replies || stats.server_udp_good == 0 {
             return;
         }
-        if !self.c.server_not_receiving {
-            self.push_event(
-                "server_not_receiving",
-                "Sent UDP packets were not acknowledged by server",
-            );
+        let sent = stats.udp_audio_sent.saturating_sub(self.c.judged_sent);
+        let received = u64::from(stats.server_udp_good.saturating_sub(self.c.judged_good));
+        if sent > 0 && sent < MIN_PACKETS_TO_JUDGE {
+            return;
         }
-        self.c.server_not_receiving = true;
+        if received * 2 >= sent {
+            self.c.bad_reports = 0;
+            self.c.server_not_receiving = false;
+        } else {
+            self.c.bad_reports += 1;
+            if self.c.bad_reports >= BAD_REPORTS_BEFORE_ALARM && !self.c.server_not_receiving {
+                self.c.server_not_receiving = true;
+                self.push_event(
+                    "server_not_receiving",
+                    format!("Server received {received} of the last {sent} UDP packets"),
+                );
+            }
+        }
+        self.restart_server_comparison(stats);
     }
 
     pub fn compute_status(
@@ -387,7 +402,7 @@ impl TxHealthTracker {
         server_suppressed: bool,
         transport: &TransportSnapshot,
     ) -> (TxAudioHealthPayload, bool) {
-        let gate_enabled = settings.noise_suppression && !settings.push_to_talk;
+        let gate_enabled = settings.noise_gate_enabled();
         let packets_dropped = self.observe_drops(now, transport.tcp_tunnel_dropped);
         let status = self.compute_status(
             now,
@@ -533,32 +548,60 @@ mod tests {
     }
 
     #[test]
-    fn tracker_udp_probe_detects_server_not_receiving_and_recovers() {
+    fn server_that_misses_most_audio_is_reported_even_when_pings_arrive() {
         let t0 = Instant::now();
-        let dropped = Arc::new(AtomicU64::new(0));
-        let mut tracker = TxHealthTracker::new(t0, 20, dropped);
-
-        let mut snap = TransportSnapshot {
-            udp_active: true,
-            udp_audio_sent: 30,
-            server_ping_replies: 1,
-            server_udp_good: 0,
-            ..Default::default()
+        let mut tracker = TxHealthTracker::new(t0, 20, Arc::new(AtomicU64::new(0)));
+        // One entry per server report, 3 s apart.  Returns the alarm after each.
+        let mut sent = 0;
+        let mut good = 1;
+        let mut replies = 0;
+        let mut now = t0;
+        let mut reports = |deltas: &[(u64, u32)]| -> Vec<bool> {
+            deltas
+                .iter()
+                .map(|(sent_delta, good_delta)| {
+                    sent += sent_delta;
+                    now += Duration::from_secs(3);
+                    let mut snap = TransportSnapshot {
+                        udp_active: true,
+                        udp_audio_sent: sent,
+                        server_udp_good: good,
+                        server_ping_replies: replies,
+                        ..Default::default()
+                    };
+                    let expected = if *sent_delta >= 25 { ProbeAction::SendPing } else { ProbeAction::Idle };
+                    assert_eq!(tracker.evaluate_transport(now, &snap), expected);
+                    good += good_delta;
+                    replies += 1;
+                    snap.server_udp_good = good;
+                    snap.server_ping_replies = replies;
+                    let _ = tracker.evaluate_transport(now, &snap);
+                    tracker.c.server_not_receiving
+                })
+                .collect()
         };
-        assert_eq!(tracker.evaluate_transport(t0, &snap), ProbeAction::SendPing);
-        assert!(!tracker.c.server_not_receiving);
+        assert_eq!(reports(&[(150, 151), (150, 130), (150, 152)]), [false; 3], "healthy, some in flight");
+        assert_eq!(reports(&[(150, 1), (150, 152)]), [false; 2], "a single bad report is not an alarm");
+        // Only the keepalive pings arrive, and the alarm must not flicker.
+        assert_eq!(reports(&[(150, 2), (150, 1), (150, 2), (150, 1)]), [false, true, true, true]);
+        assert_eq!(reports(&[(150, 150)]), [false], "clears once audio arrives again");
+        assert_eq!(reports(&[(0, 1), (0, 1), (0, 1)]), [false; 3], "silence proves nothing");
+    }
 
-        snap.server_ping_replies = 2;
-        assert_eq!(tracker.evaluate_transport(t0 + Duration::from_millis(50), &snap), ProbeAction::Idle);
-        assert!(tracker.c.server_not_receiving);
-        assert_eq!(
-            tracker.compute_status(t0 + Duration::from_millis(50), false, false, true, true),
-            TxHealthStatus::ServerNotReceiving
-        );
-
-        snap.server_udp_good = 10;
-        assert_eq!(tracker.evaluate_transport(t0 + Duration::from_millis(100), &snap), ProbeAction::Idle);
-        assert!(!tracker.c.server_not_receiving);
+    #[test]
+    fn server_without_packet_counters_does_not_raise_an_alarm() {
+        let t0 = Instant::now();
+        let mut tracker = TxHealthTracker::new(t0, 20, Arc::new(AtomicU64::new(0)));
+        for n in 1..20_u64 {
+            let snap = TransportSnapshot {
+                udp_active: true,
+                udp_audio_sent: n * 150,
+                server_ping_replies: n,
+                ..Default::default()
+            };
+            let _ = tracker.evaluate_transport(t0 + Duration::from_secs(n * 3), &snap);
+            assert!(!tracker.c.server_not_receiving);
+        }
     }
 
     #[test]

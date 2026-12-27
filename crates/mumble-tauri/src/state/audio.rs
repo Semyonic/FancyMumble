@@ -28,17 +28,18 @@ impl AppState {
     /// the outbound pipeline is automatically restarted.
     /// Volume changes are applied live via atomic handles (no restart).
     pub fn set_audio_settings(&self, settings: super::types::AudioSettings) -> Option<(bool, bool, bool)> {
-        let (old_settings, voice_active) = {
+        let (old_settings, voice_active, listening) = {
             let __session = self.inner.snapshot();
             let state = __session.lock().ok()?;
             (
                 state.audio.settings.clone(),
                 state.audio.voice_state == VoiceState::Active,
+                state.audio.voice_state != VoiceState::Inactive,
             )
         };
 
         let restart_outbound = voice_active && old_settings.needs_pipeline_restart(&settings);
-        let restart_inbound = voice_active && old_settings.needs_inbound_restart(&settings);
+        let restart_inbound = listening && old_settings.needs_inbound_restart(&settings);
         let force_tcp_changed = old_settings.force_tcp_audio != settings.force_tcp_audio;
 
         // Update live volume handles (no pipeline restart needed).
@@ -130,8 +131,7 @@ impl AppState {
                     voice_state,
                     backend: crate::audio::backend_name().to_string(),
                     input_device: state.audio.settings.selected_device.clone(),
-                    noise_gate_enabled: state.audio.settings.noise_suppression
-                        && !state.audio.settings.push_to_talk,
+                    noise_gate_enabled: state.audio.settings.noise_gate_enabled(),
                     vad_threshold: state.audio.settings.vad_threshold,
                     server_muted: state
                         .audio
@@ -211,6 +211,11 @@ mod voice_pipeline {
     impl AppState {
         /// Enable voice calling: unmute + undeaf, start audio pipelines.
         pub async fn enable_voice(&self) -> Result<(), String> {
+            let _transition = self.voice_transition.lock().await;
+            self.enable_voice_locked().await
+        }
+
+        async fn enable_voice_locked(&self) -> Result<(), String> {
             let (handle, audio_settings) = {
                 let __session = self.inner.snapshot();
                 let state = __session.lock().map_err(|e| e.to_string())?;
@@ -255,7 +260,10 @@ mod voice_pipeline {
             }
 
             // Outbound: capture -> filters -> encoder -> network.
-            self.start_outbound_pipeline(&audio_settings, &handle)?;
+            if let Err(e) = self.start_outbound_pipeline(&audio_settings, &handle) {
+                self.stop_audio();
+                return Err(e);
+            }
 
             {
                 let __session = self.inner.snapshot();
@@ -280,6 +288,12 @@ mod voice_pipeline {
 
         /// Disable voice calling: go back to deaf + muted, stop pipelines.
         pub async fn disable_voice(&self) -> Result<(), String> {
+            let _transition = self.voice_transition.lock().await;
+            self.disable_voice_locked().await
+        }
+
+        async fn disable_voice_locked(&self) -> Result<(), String> {
+            self.stop_outbound().await;
             self.stop_audio();
 
             let handle = {
@@ -355,11 +369,22 @@ mod voice_pipeline {
         }
 
         /// Stop only the outbound (mic capture) pipeline.
-        fn stop_outbound(&self) {
+        ///
+        /// The task first sends the end of the speech with a terminator, so
+        /// the last word is not cut and others see that we stopped talking.
+        async fn stop_outbound(&self) {
+            /// Normally done within one 5 ms tick; longer means the task is
+            /// stuck opening a device.
+            const STOP_TIMEOUT: Duration = Duration::from_millis(150);
+
             let arc = self.inner.snapshot();
-            if let Ok(mut state) = arc.lock() {
-                if let Some(handle) = state.audio.outbound_task_handle.take() {
-                    handle.abort();
+            let task = arc.lock().ok().and_then(|mut state| {
+                state.audio.outbound_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                state.audio.outbound_task_handle.take()
+            });
+            if let Some(mut task) = task {
+                if tokio::time::timeout(STOP_TIMEOUT, &mut task).await.is_err() {
+                    task.abort();
                 }
             }
             self.publish_inactive_tx_health(&arc, VoiceState::Muted);
@@ -369,73 +394,35 @@ mod voice_pipeline {
         ///
         /// Called when the input device (or other capture-relevant settings)
         /// change while voice is active.
-        pub fn restart_outbound(&self) -> Result<(), String> {
-            info!("restart_outbound: restarting capture pipeline with new settings");
-            self.stop_outbound();
-
-            let (audio_settings, client_handle) = {
+        pub async fn restart_outbound(&self) -> Result<(), String> {
+            let _transition = self.voice_transition.lock().await;
+            let (voice_state, audio_settings, client_handle) = {
                 let __session = self.inner.snapshot();
                 let state = __session.lock().map_err(|e| e.to_string())?;
-                (state.audio.settings.clone(), state.conn.client_handle.clone())
+                (
+                    state.audio.voice_state,
+                    state.audio.settings.clone(),
+                    state.conn.client_handle.clone(),
+                )
             };
+            // Muted while waiting for the transition lock: stay muted.
+            if voice_state != VoiceState::Active {
+                return Ok(());
+            }
+            info!("restart_outbound: restarting capture pipeline with new settings");
+            self.stop_outbound().await;
 
             self.start_outbound_pipeline(&audio_settings, &client_handle)
         }
 
-        /// Restart the inbound pipeline with the current audio settings.
+        /// Move playback to the output device from the current settings.
         ///
-        /// Called when the output device changes while voice is active.
-        pub fn restart_inbound(&self) -> Result<(), String> {
-            info!("restart_inbound: restarting playback pipeline with new settings");
-
-            // Stop the old inbound pipeline and watchdog.
-            if let Ok(mut state) = self.inner.snapshot().lock() {
-                if let Some(handle) = state.audio.inbound_watchdog_handle.take() {
-                    handle.abort();
-                }
-                if let Some(mut playback) = state.audio.mixing_playback.take() {
-                    let _ = playback.stop();
-                }
-                state.audio.mixer = None;
-            }
-
-            let audio_settings = {
-                let __session = self.inner.snapshot();
-                let state = __session.lock().map_err(|e| e.to_string())?;
-                state.audio.settings.clone()
-            };
-
-            let output_vol = Arc::new(AtomicU32::new(audio_settings.output_volume.to_bits()));
-
-            let speaker_buffers: SpeakerBuffers = Arc::new(
-                std::sync::Mutex::new(std::collections::HashMap::new()),
-            );
-            let speaker_volumes = {
-                let __session = self.inner.snapshot();
-                let state = __session.lock().map_err(|e| e.to_string())?;
-                state.audio.speaker_volumes.clone()
-            };
-            let mixer = AudioMixer::new(speaker_buffers.clone(), AudioFormat::MONO_48KHZ_F32);
-            let mut mixing_playback = PlatformAudioFactory::create_mixing_playback(
-                audio_settings.selected_output_device.as_deref(),
-                output_vol.clone(),
-                speaker_buffers,
-                speaker_volumes,
-            )?;
-            mixing_playback.set_observed_packet_samples(mixer.observed_packet_samples());
-            mixing_playback
-                .start()
-                .map_err(|e| format!("Playback start: {e}"))?;
-
-            {
-                let __session = self.inner.snapshot();
-                let mut state = __session.lock().map_err(|e| e.to_string())?;
-                state.audio.mixer = Some(mixer);
-                state.audio.mixing_playback = Some(mixing_playback);
-                state.audio.output_volume_handle = Some(output_vol);
-            }
-            self.spawn_inbound_watchdog();
-            Ok(())
+        /// Decoders are kept.  When the device cannot be opened, the watchdog
+        /// keeps retrying.
+        pub async fn restart_inbound(&self) -> Result<(), String> {
+            let _transition = self.voice_transition.lock().await;
+            info!("restart_inbound: reopening the output device");
+            recover_inbound_playback(&self.inner.snapshot())
         }
 
         fn spawn_inbound_watchdog(&self) {
@@ -456,10 +443,11 @@ mod voice_pipeline {
             audio_settings: &AudioSettings,
             client_handle: &Option<ClientHandle>,
         ) -> Result<(), String> {
+            // One session for the whole start, even if the user switches servers meanwhile.
+            let session = self.inner.snapshot();
             // Re-use existing input volume handle or create a new one.
             let (input_vol, app, own_session, max_bandwidth, server_muted, server_suppressed, tx_health, playback_restarts) = {
-                let __session = self.inner.snapshot();
-                let mut state = __session.lock().map_err(|e| e.to_string())?;
+                let mut state = session.lock().map_err(|e| e.to_string())?;
                 if let Some(prev) = state.audio.outbound_task_handle.take() {
                     prev.abort();
                 }
@@ -483,6 +471,7 @@ mod voice_pipeline {
             // loop is ready to consume them, avoiding buffer overflow on
             // startup.
 
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let outbound_handle = if let Some(ref client) = client_handle {
                 let loop_ctx = super::super::audio_tasks::OutboundLoopContext {
                     handle: client.clone(),
@@ -495,6 +484,7 @@ mod voice_pipeline {
                     server_suppressed,
                     tx_health,
                     playback_restarts,
+                    stop: stop.clone(),
                 };
                 Some(tokio::spawn(async move {
                     outbound_audio_loop(outbound, loop_ctx).await;
@@ -503,10 +493,17 @@ mod voice_pipeline {
                 None
             };
 
-            let __session = self.inner.snapshot();
-
-            let mut state = __session.lock().map_err(|e| e.to_string())?;
+            let mut state = session.lock().map_err(|e| e.to_string())?;
+            // The disconnect handler does not wait for transitions.  It ran while
+            // the pipeline was being built, so nobody would stop this task.
+            if client_handle.is_some() && state.conn.client_handle.is_none() {
+                if let Some(handle) = outbound_handle {
+                    handle.abort();
+                }
+                return Err("Disconnected while starting the microphone".into());
+            }
             state.audio.outbound_task_handle = outbound_handle;
+            state.audio.outbound_stop = stop;
             state.audio.input_volume_handle = Some(input_vol);
             Ok(())
         }
@@ -516,6 +513,11 @@ mod voice_pipeline {
         ///
         /// Used when undeafening from Inactive to land in Muted state.
         pub async fn enable_voice_muted(&self) -> Result<(), String> {
+            let _transition = self.voice_transition.lock().await;
+            self.enable_voice_muted_locked().await
+        }
+
+        async fn enable_voice_muted_locked(&self) -> Result<(), String> {
             let (handle, audio_settings) = {
                 let __session = self.inner.snapshot();
                 let state = __session.lock().map_err(|e| e.to_string())?;
@@ -583,6 +585,7 @@ mod voice_pipeline {
         /// | Active    | Muted   |
         /// | Muted     | Active  |
         pub async fn toggle_mute(&self) -> Result<(), String> {
+            let _transition = self.voice_transition.lock().await;
             let (voice_state, handle, audio_settings) = {
                 let __session = self.inner.snapshot();
                 let state = __session.lock().map_err(|e| e.to_string())?;
@@ -596,7 +599,7 @@ mod voice_pipeline {
             match voice_state {
                 VoiceState::Active => {
                     info!("toggle_mute: muting (stopping outbound)");
-                    self.stop_outbound();
+                    self.stop_outbound().await;
                     {
                         let __session = self.inner.snapshot();
                         let mut state = __session.lock().map_err(|e| e.to_string())?;
@@ -626,7 +629,7 @@ mod voice_pipeline {
                 }
                 VoiceState::Inactive => {
                     info!("toggle_mute: enabling voice from inactive");
-                    self.enable_voice().await?;
+                    self.enable_voice_locked().await?;
                     return Ok(());
                 }
             }
@@ -643,6 +646,7 @@ mod voice_pipeline {
         /// | Active    | Inactive | (deaf + muted)
         /// | Muted     | Inactive | (deaf + muted)
         pub async fn toggle_deafen(&self) -> Result<(), String> {
+            let _transition = self.voice_transition.lock().await;
             let voice_state = {
                 let __session = self.inner.snapshot();
                 let state = __session.lock().map_err(|e| e.to_string())?;
@@ -651,10 +655,10 @@ mod voice_pipeline {
 
             match voice_state {
                 VoiceState::Active | VoiceState::Muted => {
-                    self.disable_voice().await?;
+                    self.disable_voice_locked().await?;
                 }
                 VoiceState::Inactive => {
-                    self.enable_voice_muted().await?;
+                    self.enable_voice_muted_locked().await?;
                 }
             }
             Ok(())
@@ -665,6 +669,7 @@ mod voice_pipeline {
         /// Transitions Muted/Inactive -> Active and sends unmute to the server.
         /// If already Active, this is a no-op so rapid key repeats are harmless.
         pub async fn push_to_talk_start(&self) -> Result<(), String> {
+            let _transition = self.voice_transition.lock().await;
             let (voice_state, handle, audio_settings) = {
                 let __session = self.inner.snapshot();
                 let state = __session.lock().map_err(|e| e.to_string())?;
@@ -680,7 +685,7 @@ mod voice_pipeline {
             }
 
             if voice_state == VoiceState::Inactive {
-                self.enable_voice_muted().await?;
+                self.enable_voice_muted_locked().await?;
             }
 
             self.start_outbound_pipeline(&audio_settings, &handle)?;
@@ -704,6 +709,7 @@ mod voice_pipeline {
         /// Transitions Active -> Muted and sends mute to the server.
         /// If not Active, this is a no-op.
         pub async fn push_to_talk_end(&self) -> Result<(), String> {
+            let _transition = self.voice_transition.lock().await;
             let (voice_state, handle) = {
                 let __session = self.inner.snapshot();
                 let state = __session.lock().map_err(|e| e.to_string())?;
@@ -714,7 +720,7 @@ mod voice_pipeline {
                 return Ok(());
             }
 
-            self.stop_outbound();
+            self.stop_outbound().await;
             {
                 let __session = self.inner.snapshot();
                 let mut state = __session.lock().map_err(|e| e.to_string())?;
@@ -995,6 +1001,7 @@ mod voice_pipeline {
     pub(in crate::state) fn recover_inbound_playback(
         session: &Arc<std::sync::Mutex<crate::state::SharedState>>,
     ) -> Result<(), String> {
+        let old_playback;
         let (selected_output, output_vol, speaker_buffers, speaker_volumes, observed_pkt) = {
             let mut state = session.lock().map_err(|e| e.to_string())?;
             if state.audio.voice_state == VoiceState::Inactive {
@@ -1012,11 +1019,14 @@ mod voice_pipeline {
                 .unwrap_or_else(|| Arc::new(AtomicU32::new(state.audio.settings.output_volume.to_bits())));
             let speaker_volumes = state.audio.speaker_volumes.clone();
             let selected_output = state.audio.settings.selected_output_device.clone();
-            if let Some(mut old_pb) = state.audio.mixing_playback.take() {
-                let _ = old_pb.stop();
-            }
+            old_playback = state.audio.mixing_playback.take();
             (selected_output, output_vol, buffers, speaker_volumes, observed)
         };
+        // Closing a stream can wait for its audio thread; do not hold up the
+        // network loop, which needs the same lock for every voice packet.
+        if let Some(mut old) = old_playback {
+            let _ = old.stop();
+        }
 
         let recovered_buffers = Arc::clone(&speaker_buffers);
         let mut fresh_pb = PlatformAudioFactory::create_mixing_playback(
@@ -1215,6 +1225,9 @@ mod voice_pipeline {
                 ..DenoiserConfig::default()
             };
             filters.push(Box::new(SpectralDenoiser::new(denoiser_config)));
+        }
+        // With push-to-talk the key decides what is sent.
+        if settings.noise_gate_enabled() {
             let hold_scale = 20 / dsp_frame_ms.max(1);
             filters.push(Box::new(NoiseGate::new(NoiseGateConfig {
                 open_threshold: settings.vad_threshold,
@@ -1325,6 +1338,43 @@ mod voice_pipeline {
             let ok60 = compute_effective_compression(72_000, 60, Some(558_000));
             assert_eq!(ok60.bitrate_bps, 72_000);
             assert!(!ok60.use_cbr);
+        }
+
+        #[tokio::test]
+        async fn voice_transitions_wait_for_each_other() {
+            async fn waits(transition: impl std::future::Future<Output = Result<(), String>>) -> bool {
+                tokio::time::timeout(Duration::from_millis(20), transition).await.is_err()
+            }
+            let app = AppState::new();
+            let running = app.voice_transition.lock().await;
+            assert!(waits(app.enable_voice()).await);
+            assert!(waits(app.enable_voice_muted()).await);
+            assert!(waits(app.disable_voice()).await);
+            assert!(waits(app.toggle_mute()).await);
+            assert!(waits(app.toggle_deafen()).await);
+            assert!(waits(app.push_to_talk_start()).await);
+            assert!(waits(app.push_to_talk_end()).await);
+            assert!(waits(app.restart_outbound()).await);
+            assert!(waits(app.restart_inbound()).await);
+            drop(running);
+
+            // A tap shorter than the time it takes to open the microphone.
+            if let Ok(mut state) = app.inner.snapshot().lock() {
+                state.audio.voice_state = VoiceState::Muted;
+            }
+            let (start, end) = tokio::join!(app.push_to_talk_start(), app.push_to_talk_end());
+            assert_eq!((start, end), (Ok(()), Ok(())));
+            assert_eq!(app.voice_state(), VoiceState::Muted, "the microphone must not stay open");
+        }
+
+        #[test]
+        fn push_to_talk_is_not_gated() {
+            let voice_activation = AudioSettings { auto_gain: false, ..Default::default() };
+            let push_to_talk = AudioSettings { push_to_talk: true, ..voice_activation.clone() };
+            // Denoiser and gate, or just the denoiser.
+            assert_eq!(build_outbound_filters(&voice_activation, 10).len(), 2);
+            assert_eq!(build_outbound_filters(&push_to_talk, 10).len(), 1);
+            assert!(voice_activation.needs_pipeline_restart(&push_to_talk));
         }
 
         #[test]

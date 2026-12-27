@@ -420,21 +420,14 @@ mod tests {
             let config = OpusEncoderConfig { bitrate: 64_000, frame_size: 960, vbr, ..Default::default() };
             let mut enc = OpusEncoder::new(config, fmt)?;
             // Alternate silence and noise, the hardest case for a rate limit.
-            let mut noise = 1_u32;
-            (0..40)
-                .map(|n| {
-                    let mut frame = silent_frame(fmt, 960);
-                    if n % 2 == 1 {
-                        frame.data = (0..960)
-                            .flat_map(|_| {
-                                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                                (noise as f32 / u32::MAX as f32 - 0.5).to_ne_bytes()
-                            })
-                            .collect();
-                    }
-                    Ok(enc.encode(&frame)?.data.len())
-                })
-                .collect()
+            let silence = silent_frame(fmt, 960);
+            let mut noise = silent_frame(fmt, 960);
+            let mut seed = 1_u32;
+            noise.data.chunks_mut(4).for_each(|sample| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                sample.copy_from_slice(&(seed as f32 / u32::MAX as f32 - 0.5).to_ne_bytes());
+            });
+            [&silence, &noise].repeat(20).into_iter().map(|f| Ok(enc.encode(f)?.data.len())).collect()
         };
         // 64 kbit/s for 20 ms = 160 bytes.
         assert_eq!(packet_sizes(false)?.into_iter().collect::<Vec<_>>(), [160]);

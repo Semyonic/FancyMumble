@@ -992,7 +992,9 @@ mod tests {
         for _ in 0..8 {
             let _ = pipeline.tick()?;
         }
-        let last = pipeline.finish()?.expect("terminator with the buffered speech");
+        let Some(last) = pipeline.finish()? else {
+            panic!("expected a terminator with the buffered speech");
+        };
         assert_eq!(last.sequence, 6);
         assert_eq!(decoded_samples(&last)?, 2880);
         assert!(pipeline.finish()?.is_none());

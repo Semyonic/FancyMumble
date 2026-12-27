@@ -2007,7 +2007,7 @@ mod tests {
             .await;
         }
 
-        /// UDPTunnel messages queued for the server.  Any of them makes murmur
+        /// `UDPTunnel` messages queued for the server.  Any of them makes murmur
         /// switch the voice it sends us from UDP to the TCP tunnel.
         fn tunnelled(&mut self) -> usize {
             let mut count = 0;

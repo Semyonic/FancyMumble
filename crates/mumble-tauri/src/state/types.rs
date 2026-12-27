@@ -1090,9 +1090,15 @@ impl AudioSettings {
             || self.bitrate_bps != other.bitrate_bps
             || self.frame_size_ms != other.frame_size_ms
             || self.noise_suppression != other.noise_suppression
+            || self.push_to_talk != other.push_to_talk
             || self.denoiser_algorithm != other.denoiser_algorithm
             || self.denoiser_params != other.denoiser_params
             || self.auto_input_sensitivity != other.auto_input_sensitivity
+    }
+
+    /// Whether the noise gate decides when to transmit (voice activation).
+    pub fn noise_gate_enabled(&self) -> bool {
+        self.noise_suppression && !self.push_to_talk
     }
 
     /// Whether the output device changed, requiring inbound pipeline restart.

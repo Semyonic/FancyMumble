@@ -131,8 +131,10 @@ pub(super) async fn inbound_playback_watchdog(session: Arc<Mutex<SharedState>>) 
             (stream, state.audio.settings.selected_output_device.is_none())
         };
 
-        // Asking the OS costs a device query, so do it every other poll.
-        let default_device = (follows_default && polls.is_multiple_of(2))
+        // CoreAudio moves a default output stream to the new default by itself.
+        // Elsewhere, asking costs a device query, so do it every other poll.
+        let poll_default = !cfg!(target_os = "macos") && polls.is_multiple_of(2);
+        let default_device = (follows_default && poll_default)
             .then(crate::audio::default_output_device_name)
             .flatten();
 

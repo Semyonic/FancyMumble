@@ -129,19 +129,14 @@ async fn record(
             break;
         }
 
-        let Ok(mut frame) = ctx.capture.read_frame() else {
-            continue;
-        };
-
-        if let Err(e) = ctx.filters.process(&mut frame) {
-            debug!("voice_replay: filter chain error: {e}");
-        }
-
-        for &sample in frame.as_f32_samples() {
-            if buffer.len() >= capacity_samples {
-                break;
+        // Capture delivers 10 ms frames, so there are several per tick.
+        while let Ok(mut frame) = ctx.capture.read_frame() {
+            if let Err(e) = ctx.filters.process(&mut frame) {
+                debug!("voice_replay: filter chain error: {e}");
             }
-            buffer.push(sample);
+            let room = capacity_samples - buffer.len();
+            let samples = frame.as_f32_samples();
+            buffer.extend_from_slice(&samples[..samples.len().min(room)]);
         }
 
         emit_state(

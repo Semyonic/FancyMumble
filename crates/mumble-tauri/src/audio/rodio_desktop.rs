@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::mpsc::{self, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 const MONO_CHANNELS: NonZero<u16> = NonZero::new(1).unwrap();
 const SAMPLE_RATE_48K: NonZero<u32> = NonZero::new(48_000).unwrap();
@@ -199,8 +200,22 @@ impl AudioCapture for RodioCapture {
 /// 100 times per second instead of 48 000.
 const CAPTURE_CHUNK: usize = 480;
 
+/// How long a freshly opened microphone may take to deliver its first
+/// samples (Bluetooth headsets switch profiles first).
+const MIC_START_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a running microphone may deliver nothing before the stream counts
+/// as dead.
+const MIC_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Forward microphone samples until capture stops or the stream dies.
+///
+/// `mic.next()` is only called when samples are waiting (`size_hint`).  On an
+/// empty buffer it would block forever if the device went silent without an
+/// error, leaking the thread and its stream, and it would end the stream for
+/// good after any reported error, even an ALSA overrun that has already been
+/// recovered.
 fn capture_thread(
-    mut mic: rodio::microphone::Microphone,
+    mut mic: impl Iterator<Item = f32>,
     channels: usize,
     sample_rate: u32,
     tx: SyncSender<Vec<f32>>,
@@ -209,8 +224,25 @@ fn capture_thread(
     let mut chunk: Vec<f32> = Vec::with_capacity(CAPTURE_CHUNK);
     let mut resampler = super::MonoResampler::new(sample_rate, 48_000);
     let mut dropped_warned = false;
+    let mut last_sample_at = Instant::now();
+    let mut idle_timeout = MIC_START_TIMEOUT;
+    let mut available = 0;
 
     while running.load(Ordering::Relaxed) {
+        if available == 0 {
+            available = mic.size_hint().0 / channels;
+            if available == 0 {
+                if last_sample_at.elapsed() >= idle_timeout {
+                    warn!("rodio microphone delivered no samples for {idle_timeout:?}, ending stream");
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            last_sample_at = Instant::now();
+            idle_timeout = MIC_IDLE_TIMEOUT;
+        }
+        available -= 1;
         let mut sum = 0.0f32;
         for _ in 0..channels {
             match mic.next() {
@@ -256,10 +288,6 @@ const PRE_BUFFER_SAMPLES: usize = 1920;
 /// ~200 lock attempts/s per source) while letting a transient jitter
 /// recover within a few ms instead of forcing a full 20 ms of decay.
 const UNDERRUN_BACKOFF_SAMPLES: usize = 240;
-/// Consecutive empty refills before re-priming the buffer.  Each
-/// empty refill represents one [`UNDERRUN_BACKOFF_SAMPLES`] period
-/// (5 ms), so 300 corresponds to ~1.5 s of sustained silence.
-const REPRIME_AFTER: u32 = 300;
 
 /// A rodio [`Source`] that reads from per-speaker ring buffers and
 /// yields mixed mono `f32` samples at 48 kHz.
@@ -407,7 +435,9 @@ impl MumbleMixerSource {
         if !drained || valid_count == 0 {
             self.consecutive_empty += 1;
             self.diag.underrun_refills += 1;
-            if self.consecutive_empty >= REPRIME_AFTER {
+            let empty_samples = self.consecutive_empty as usize * UNDERRUN_BACKOFF_SAMPLES;
+            let packet_samples = self.observed_packet_samples.load(Ordering::Relaxed);
+            if self.primed && empty_samples >= super::reprime_after_samples(packet_samples) {
                 self.primed = false;
                 self.diag.reprime_count += 1;
             }
@@ -554,7 +584,7 @@ impl Source for MumbleMixerSource {
         SAMPLE_RATE_48K
     }
 
-    fn total_duration(&self) -> Option<std::time::Duration> {
+    fn total_duration(&self) -> Option<Duration> {
         None
     }
 }
@@ -993,10 +1023,54 @@ mod tests {
             "one chunk of underrun should count as {expected_empty} empty refills, not {}", src.consecutive_empty
         );
         assert_eq!(src.diag.reprime_count, 0, "no repriming should have occurred");
-        assert!(
-            expected_empty < REPRIME_AFTER,
-            "REPRIME_AFTER ({REPRIME_AFTER}) must be larger than a single-chunk underrun ({expected_empty})"
-        );
+    }
+
+    #[test]
+    fn every_utterance_starts_with_a_jitter_cushion() {
+        let buffers: SpeakerBuffers = Arc::new(Mutex::new(HashMap::new()));
+        let mut src = make_source(buffers.clone(), Arc::default());
+        src.observed_packet_samples = Arc::new(AtomicUsize::new(2880));
+        let receive_60ms = || {
+            let mut bufs = buffers.lock().unwrap();
+            bufs.entry(1).or_default().extend([0.4_f32; 2880]);
+        };
+        let mut loudest = |samples: usize| (0..samples).map(|_| src.next().unwrap().abs()).fold(0.0, f32::max);
+
+        receive_60ms();
+        receive_60ms();
+        assert!(loudest(5760 + 480) > 0.3, "first utterance is played");
+        let _ = loudest(14_400); // 300 ms pause between two sentences
+
+        receive_60ms();
+        assert!(loudest(1920) < 1e-3, "wait for the second packet instead of running dry after the first");
+        receive_60ms();
+        assert!(loudest(2880) > 0.3);
+    }
+
+    /// Microphone that delivers `samples` and then goes silent without an error.
+    struct StallingMic(usize);
+    impl Iterator for StallingMic {
+        type Item = f32;
+        fn next(&mut self) -> Option<f32> {
+            assert!(self.0 > 0, "a real microphone would block here forever");
+            self.0 -= 1;
+            Some(0.25)
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.0, None)
+        }
+    }
+
+    #[test]
+    fn a_microphone_that_goes_silent_ends_the_stream() {
+        let (tx, rx) = mpsc::sync_channel(100);
+        let running = Arc::new(AtomicBool::new(true));
+        let started = Instant::now();
+        // 40 ms of stereo audio.
+        capture_thread(StallingMic(2 * 1920), 2, 48_000, tx, running);
+        assert!(started.elapsed() < MIC_IDLE_TIMEOUT * 2);
+        let received: Vec<Vec<f32>> = rx.iter().collect();
+        assert_eq!(received.concat(), vec![0.25; 1920], "everything before the stall is delivered");
     }
 
     #[test]

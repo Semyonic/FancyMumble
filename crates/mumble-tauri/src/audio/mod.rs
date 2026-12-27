@@ -159,6 +159,16 @@ pub(crate) fn adaptive_prebuffer_targets(packet_samples: usize) -> (usize, usize
     (pre_buffer, prime_timeout)
 }
 
+/// Length of an empty buffer after which the next audio is a new utterance
+/// that has to fill the pre-buffer again.
+///
+/// Shorter gaps are late packets.  Without a new cushion every sentence after
+/// a pause would start with an underrun at each packet boundary.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn reprime_after_samples(packet_samples: usize) -> usize {
+    (2 * packet_samples).clamp(1920, 5760)
+}
+
 /// Whether a stream error means the stream has to be reopened.
 ///
 /// ALSA reports every underrun/overrun through the error callback and then

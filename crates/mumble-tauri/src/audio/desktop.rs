@@ -627,7 +627,8 @@ struct OutputCallbackCtx {
     diag: CallbackDiag,
     pb_state: PlaybackState,
     mixed_buf: Vec<f32>,
-    consecutive_empty: u32,
+    /// Samples requested since the speaker buffers ran dry.
+    empty_samples: usize,
 }
 
 impl OutputCallbackCtx {
@@ -657,13 +658,13 @@ impl OutputCallbackCtx {
 
         if !drained || valid_count == 0 {
             self.diag.underrun += 1;
-            self.consecutive_empty += 1;
-            const REPRIME_AFTER: u32 = 150;
-            if self.consecutive_empty >= REPRIME_AFTER {
+            self.empty_samples += src_needed;
+            let packet_samples = self.observed_packet_samples.load(Ordering::Relaxed);
+            if self.empty_samples >= super::reprime_after_samples(packet_samples) {
                 self.primed.store(false, Ordering::Relaxed);
             }
         } else {
-            self.consecutive_empty = 0;
+            self.empty_samples = 0;
             if valid_count < src_needed {
                 self.diag.partial += 1;
             }
@@ -718,7 +719,7 @@ impl super::MixingPlayback for CpalMixingPlayback {
             diag: CallbackDiag { callbacks: 0, underrun: 0, partial: 0, none: 0, peak: 0.0, buf_depth: 0 },
             pb_state: PlaybackState { last_sample: 0.0, in_underrun: false, ramp_pos: 0, underrun_samples: 0 },
             mixed_buf: Vec::new(),
-            consecutive_empty: 0,
+            empty_samples: 0,
         };
         let err_slot = self.stream_error.clone();
         let err_cb = move |err: cpal::StreamError| {

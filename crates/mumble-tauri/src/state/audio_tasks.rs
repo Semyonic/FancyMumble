@@ -71,6 +71,8 @@ pub(super) struct OutboundLoopContext {
     pub server_suppressed: Arc<AtomicBool>,
     pub tx_health: Arc<Mutex<TxAudioHealthPayload>>,
     pub playback_restarts: Arc<AtomicU32>,
+    /// Set by `stop_outbound`: finish the transmission and exit.
+    pub stop: Arc<AtomicBool>,
 }
 
 /// Background task that reads from the microphone, encodes, and queues
@@ -85,7 +87,7 @@ pub(super) async fn outbound_audio_loop(
     // Bounded channel: 50 packets ~ 1 second of audio at 20ms/frame.
     let (tx, rx) = tokio::sync::mpsc::channel::<AudioPacketOut>(50);
     let send_dropped = Arc::new(AtomicU64::new(0));
-    let _outbound_send_task = tokio::spawn(outbound_send_task(
+    let send_task = tokio::spawn(outbound_send_task(
         rx,
         ctx.handle.clone(),
         Arc::clone(&send_dropped),
@@ -107,7 +109,6 @@ pub(super) async fn outbound_audio_loop(
     let mut interval = tokio::time::interval(Duration::from_millis(5));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut stats = OutboundStats::default();
-    let mut last_tick = tokio::time::Instant::now();
     let mut last_emit = Instant::now();
     #[cfg(not(target_os = "android"))]
     let mut default_input = DefaultInputWatch::new();
@@ -119,20 +120,17 @@ pub(super) async fn outbound_audio_loop(
 
     loop {
         let _ = interval.tick().await;
-        let now_tok = tokio::time::Instant::now();
-        let elapsed = now_tok.duration_since(last_tick);
-        last_tick = now_tok;
         let now = Instant::now();
 
-        if elapsed > Duration::from_millis(200) {
-            warn!(
-                "outbound_audio: tick delayed by {:.0} ms, skipping to discard stale audio",
-                elapsed.as_millis()
-            );
+        if ctx.stop.load(Ordering::Relaxed) {
+            // What was said before the key was released still belongs to it.
             if let Some(ref mut p) = pipeline {
-                while p.tick().is_ok_and(|t| !matches!(t, OutboundTick::NoData)) {}
+                drain_captured(p, &tx, &ctx, &mut guard, &mut stats, &mut tracker, now);
             }
-            continue;
+            close_pipeline(&mut pipeline, &tx, &mut guard);
+            drop(tx);
+            let _ = send_task.await;
+            return;
         }
 
         #[cfg(not(target_os = "android"))]
@@ -141,7 +139,7 @@ pub(super) async fn outbound_audio_loop(
         {
             warn!("outbound_audio: OS default input changed, restarting capture");
             tracker.push_event("default_input_changed", "Default microphone changed, switching stream");
-            close_pipeline(&mut pipeline, &mut guard);
+            close_pipeline(&mut pipeline, &tx, &mut guard);
             next_recovery_at = Some(now);
         }
 
@@ -237,18 +235,14 @@ fn step_pipeline(
     now: Instant,
 ) {
     if let Some(ref mut p) = pipeline {
-        for _ in 0..10 {
-            if !process_outbound_tick(p, tx, ctx, guard, stats, tracker, now) {
-                break;
-            }
-        }
+        drain_captured(p, tx, ctx, guard, stats, tracker, now);
         if tracker.capture_error.is_some() {
-            close_pipeline(pipeline, guard);
+            close_pipeline(pipeline, tx, guard);
             *next_recovery_at = Some(now + recovery_backoff(tracker.c.recovery_attempts));
         } else if now.duration_since(tracker.last_frame_at) >= STALL_THRESHOLD {
             warn!("outbound_audio: capture stalled, restarting capture pipeline");
             tracker.push_event("capture_stalled", "No audio frames for 3.5s, restarting mic");
-            close_pipeline(pipeline, guard);
+            close_pipeline(pipeline, tx, guard);
             *next_recovery_at = Some(now + recovery_backoff(tracker.c.recovery_attempts));
         }
     } else if next_recovery_at.is_some_and(|at| now >= at) {
@@ -256,8 +250,37 @@ fn step_pipeline(
     }
 }
 
-fn close_pipeline(pipeline: &mut Option<OutboundPipeline>, guard: &mut TalkingGuard) {
+/// Process the frames captured since the last tick.
+fn drain_captured(
+    pipeline: &mut OutboundPipeline,
+    tx: &tokio::sync::mpsc::Sender<AudioPacketOut>,
+    ctx: &OutboundLoopContext,
+    guard: &mut TalkingGuard,
+    stats: &mut OutboundStats,
+    tracker: &mut TxHealthTracker,
+    now: Instant,
+) {
+    for _ in 0..10 {
+        if !process_outbound_tick(pipeline, tx, ctx, guard, stats, tracker, now) {
+            break;
+        }
+    }
+}
+
+/// Stop capturing and end a running transmission with a terminator.
+fn close_pipeline(
+    pipeline: &mut Option<OutboundPipeline>,
+    tx: &tokio::sync::mpsc::Sender<AudioPacketOut>,
+    guard: &mut TalkingGuard,
+) {
     if let Some(mut p) = pipeline.take() {
+        if let Ok(Some(packet)) = p.finish() {
+            let _ = tx.try_send(AudioPacketOut {
+                data: packet.data,
+                sequence: packet.sequence,
+                is_terminator: true,
+            });
+        }
         let _ = p.stop();
     }
     clear_talking_guard(guard);
@@ -344,6 +367,10 @@ fn maybe_publish_tx_health(
     if !status_changed && now.duration_since(*last_emit) < HEALTH_EMIT_INTERVAL {
         return;
     }
+    // Mute already published its own status; do not overwrite it.
+    if ctx.stop.load(Ordering::Relaxed) {
+        return;
+    }
     *last_emit = now;
     if let Ok(mut slot) = ctx.tx_health.lock() {
         *slot = payload.clone();
@@ -376,8 +403,7 @@ fn process_outbound_tick(
     now: Instant,
 ) -> bool {
     use tauri::Emitter;
-    let gate_enabled =
-        ctx.audio_settings.noise_suppression && !ctx.audio_settings.push_to_talk;
+    let gate_enabled = ctx.audio_settings.noise_gate_enabled();
 
     match pipeline.tick_with_metrics() {
         Ok((OutboundTick::Audio(packet), metrics)) => {
