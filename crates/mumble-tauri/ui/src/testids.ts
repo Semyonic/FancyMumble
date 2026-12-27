@@ -59,6 +59,7 @@ export const TID = {
   txHealthPopover: "tx-health-popover",
   txHealthRestartMic: "tx-health-restart-mic",
   txHealthToggleTcp: "tx-health-toggle-tcp",
+  bitrateCapHint: "bitrate-cap-hint",
 } as const;
 
 export type TestId = (typeof TID)[keyof typeof TID];

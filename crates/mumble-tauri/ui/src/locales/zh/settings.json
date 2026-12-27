@@ -68,6 +68,7 @@
     "qualityHint": "更高的比特率带来更好的音质，但会占用更多带宽。",
     "audioPerPacket": "每包音频",
     "audioPerPacketHint": "数值越小延迟越低，数值越大带宽利用率越高。",
+    "bitrateCapHint": "每包 {{ms}} 毫秒时，比特率上限为 {{max}} kb/s，因为服务器会丢弃更大的数据包。如需更高比特率，请选择更短的数据包。",
     "network": "网络",
     "forceTcpAudio": "强制使用 TCP 音频",
     "forceTcpAudioHint": "始终通过 TCP 隧道而不是 UDP 发送音频。当你处于严格的防火墙或阻止 UDP 的 NAT 之后时使用。",

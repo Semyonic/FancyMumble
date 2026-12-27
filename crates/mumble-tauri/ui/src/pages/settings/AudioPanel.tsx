@@ -16,6 +16,7 @@ import {
   SlidersIcon,
   SparklesIcon,
 } from "../../icons";
+import { TID } from "../../testids";
 import { isDesktopPlatform } from "../../utils/platform";
 import { Toggle, SliderField } from "./SharedControls";
 import { DenoiserAdvancedControls } from "./DenoiserAdvancedControls";
@@ -43,6 +44,15 @@ const FRAME_SIZE_OPTIONS = [
   { value: 40, label: "40 ms" },
   { value: 60, label: "60 ms" },
 ];
+
+/** Largest Opus payload per packet the backend targets (`MAX_OPUS_PACKET_TARGET_BYTES`
+ *  in mumble-protocol), so packets stay under the server's 1024-byte limit. */
+const MAX_OPUS_PACKET_BYTES = 920;
+
+/** Highest bitrate (bit/s) that fits one packet of the given duration. */
+function packetBitrateCap(frameSizeMs: number): number {
+  return Math.floor((MAX_OPUS_PACKET_BYTES * 8 * 1000) / frameSizeMs);
+}
 
 function buildDenoiserOptions(t: (key: string) => string): readonly RadioCardOption<NoiseSuppressionAlgorithm>[] {
   return [
@@ -339,6 +349,14 @@ export function AudioPanel({
               </label>
             ))}
           </div>
+          {settings.bitrate_bps > packetBitrateCap(settings.frame_size_ms) && (
+            <p className={styles.fieldHint} data-testid={TID.bitrateCapHint}>
+              {t("audio.bitrateCapHint", {
+                ms: settings.frame_size_ms,
+                max: Math.floor(packetBitrateCap(settings.frame_size_ms) / 1000),
+              })}
+            </p>
+          )}
         </div>
       </section>
 

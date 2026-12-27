@@ -818,6 +818,14 @@ export interface TxAudioHealth {
   capture_restarts: number;
   recovery_attempts: number;
   capture_error: string | null;
+  /** UDP stopped working and audio was moved to the TCP tunnel automatically. */
+  udp_fallback_active: boolean;
+  udp_fallbacks: number;
+  udp_recoveries: number;
+  rx_decrypt_errors: number;
+  rx_resyncs_requested: number;
+  rx_resyncs_applied: number;
+  playback_restarts: number;
   recent_events: TxHealthEvent[];
 }
 

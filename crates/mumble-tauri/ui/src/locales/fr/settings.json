@@ -68,6 +68,7 @@
     "qualityHint": "Un débit plus élevé améliore la qualité audio, mais consomme plus de bande passante.",
     "audioPerPacket": "Audio par paquet",
     "audioPerPacketHint": "Des valeurs plus faibles réduisent la latence ; des valeurs plus élevées économisent la bande passante.",
+    "bitrateCapHint": "À {{ms}} ms par paquet, le débit est limité à {{max}} kb/s, car le serveur rejette les paquets plus gros. Choisissez des paquets plus courts pour un débit supérieur.",
     "network": "Réseau",
     "forceTcpAudio": "Forcer l'audio TCP",
     "forceTcpAudioHint": "Envoie toujours l'audio par le tunnel TCP plutôt que par UDP. Utile si vous êtes derrière un pare-feu strict ou un NAT qui bloque l'UDP.",

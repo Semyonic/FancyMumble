@@ -387,3 +387,26 @@ describe("Shortcut event filtering", () => {
     expect(registerFn).not.toHaveBeenCalled();
   });
 });
+
+// -- Compression: server packet size limit --------------------------
+
+describe("Bitrate cap hint", () => {
+  it.each([
+    { bitrate_bps: 320_000, frame_size_ms: 60, max: "122 kb/s" },
+    { bitrate_bps: 320_000, frame_size_ms: 40, max: "184 kb/s" },
+  ])("explains the cap at $frame_size_ms ms", ({ bitrate_bps, frame_size_ms, max }) => {
+    renderPanel({ bitrate_bps, frame_size_ms });
+    const hint = screen.getByTestId("bitrate-cap-hint");
+    expect(hint.textContent).toContain(max);
+    expect(hint.textContent).toContain(`${frame_size_ms} ms`);
+  });
+
+  it.each([
+    { bitrate_bps: 320_000, frame_size_ms: 20 },
+    { bitrate_bps: 184_000, frame_size_ms: 40 },
+    { bitrate_bps: 72_000, frame_size_ms: 60 },
+  ])("stays hidden when $bitrate_bps bps at $frame_size_ms ms fits", (settings) => {
+    renderPanel(settings);
+    expect(screen.queryByTestId("bitrate-cap-hint")).toBeNull();
+  });
+});

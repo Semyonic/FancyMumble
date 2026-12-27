@@ -60,6 +60,13 @@ function makeHealth(overrides: Partial<TxAudioHealth> = {}): TxAudioHealth {
     capture_restarts: 0,
     recovery_attempts: 0,
     capture_error: null,
+    udp_fallback_active: false,
+    udp_fallbacks: 0,
+    udp_recoveries: 0,
+    rx_decrypt_errors: 0,
+    rx_resyncs_requested: 0,
+    rx_resyncs_applied: 0,
+    playback_restarts: 0,
     recent_events: [],
     ...overrides,
   };
@@ -204,6 +211,68 @@ describe("TxAudioHealthBar", () => {
     expect(invokeMock).toHaveBeenCalledWith("get_audio_settings", undefined);
     expect(invokeMock).toHaveBeenCalledWith("set_audio_settings", {
       settings: expect.objectContaining({ force_tcp_audio: true }),
+    });
+  });
+
+  it("labels the TCP pill as a fallback only while the automatic fallback is active", async () => {
+    invokeMock.mockResolvedValueOnce(makeHealth({ udp_active: false, udp_fallback_active: true }));
+    render(<TxAudioHealthBar voiceState="active" />);
+    const bar = await screen.findByTestId(TID.txHealthBar);
+    expect(bar.textContent).toContain("TCP (Fallback)");
+
+    act(() => {
+      listenHandlers.get("tx-audio-health")?.({
+        payload: makeHealth({ udp_active: false, udp_fallback_active: false }),
+      });
+    });
+    expect(bar.textContent).toContain("TCP");
+    expect(bar.textContent).not.toContain("Fallback");
+  });
+
+  it("shows automatic fallback, receive and playback recovery counters", async () => {
+    invokeMock.mockResolvedValueOnce(
+      makeHealth({
+        udp_fallbacks: 3,
+        udp_recoveries: 2,
+        rx_decrypt_errors: 17,
+        rx_resyncs_requested: 5,
+        rx_resyncs_applied: 4,
+        playback_restarts: 6,
+      }),
+    );
+    render(<TxAudioHealthBar voiceState="active" />);
+    fireEvent.click(await screen.findByTestId(TID.txHealthBar));
+
+    const valueOf = (label: string) => screen.getByText(label).nextElementSibling?.textContent;
+    expect(valueOf("Auto TCP / Back to UDP")).toBe("3 / 2");
+    expect(valueOf("RX Decrypt Errors")).toBe("17");
+    expect(valueOf("RX Resync (Req / Applied)")).toBe("5 / 4");
+    expect(valueOf("Playback Restarts")).toBe("6");
+  });
+
+  it.each([
+    { name: "UDP", udp_active: true, udp_fallback_active: false, label: "Switch to TCP", force: true },
+    { name: "automatic fallback", udp_active: false, udp_fallback_active: true, label: "Stay on TCP", force: true },
+    { name: "forced TCP", udp_active: false, udp_fallback_active: false, label: "Switch to UDP", force: false },
+  ])("does what the transport button says in $name mode", async ({ udp_active, udp_fallback_active, label, force }) => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "get_tx_audio_health") {
+        return Promise.resolve(makeHealth({ udp_active, udp_fallback_active }));
+      }
+      // Same stored value in every mode: the button must set the state it names, not flip this one.
+      if (cmd === "get_audio_settings") return Promise.resolve(makeAudioSettings({ force_tcp_audio: false }));
+      return Promise.resolve(null);
+    });
+    render(<TxAudioHealthBar voiceState="active" />);
+    fireEvent.click(await screen.findByTestId(TID.txHealthBar));
+
+    const button = screen.getByTestId(TID.txHealthToggleTcp);
+    expect(button.textContent).toContain(label);
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(invokeMock).toHaveBeenCalledWith("set_audio_settings", {
+      settings: expect.objectContaining({ force_tcp_audio: force }),
     });
   });
 });

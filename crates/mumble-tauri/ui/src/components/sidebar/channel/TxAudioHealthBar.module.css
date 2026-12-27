@@ -129,6 +129,11 @@
   flex-shrink: 0;
 }
 
+.transportPillFallback {
+  background: rgba(234, 179, 8, 0.18);
+  color: #eab308;
+}
+
 .popover {
   position: fixed;
   z-index: 1200;

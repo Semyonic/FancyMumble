@@ -52,6 +52,19 @@ function formatEventTime(tsMs: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+type TransportMode = "udp" | "fallback" | "tcp";
+
+function transportMode(health: TxAudioHealth): TransportMode {
+  if (health.udp_active) return "udp";
+  return health.udp_fallback_active ? "fallback" : "tcp";
+}
+
+const TRANSPORT_LABELS = {
+  udp: { pill: "txHealth.transportUdp", full: "txHealth.transportUdpFull", action: "txHealth.switchToTcp" },
+  fallback: { pill: "txHealth.transportTcpFallback", full: "txHealth.transportTcpFallbackFull", action: "txHealth.stayOnTcp" },
+  tcp: { pill: "txHealth.transportTcp", full: "txHealth.transportTcpFull", action: "txHealth.switchToUdp" },
+} as const;
+
 interface TxAudioHealthBarProps {
   readonly voiceState: VoiceState;
 }
@@ -137,12 +150,12 @@ export default function TxAudioHealthBar({ voiceState }: Readonly<TxAudioHealthB
     }
   }, []);
 
-  const handleToggleTcp = useCallback(async () => {
+  const handleSetForceTcp = useCallback(async (force: boolean) => {
     setBusyAction("tcp");
     try {
       const current = await invoke<AudioSettings>("get_audio_settings");
       await invoke("set_audio_settings", {
-        settings: { ...current, force_tcp_audio: !current.force_tcp_audio },
+        settings: { ...current, force_tcp_audio: force },
       });
     } catch {
       // Ignore transient errors.
@@ -165,6 +178,8 @@ export default function TxAudioHealthBar({ voiceState }: Readonly<TxAudioHealthB
   if (!health) return null;
 
   const severity = statusSeverity(health.status);
+  const transport = transportMode(health);
+  const transportLabels = TRANSPORT_LABELS[transport];
   const statusLabel = t(`txHealth.status.${health.status}`);
   const diagnosisText = t(`txHealth.diagnosis.${health.status}`);
   const rawPct = linearToVuPercent(health.raw_rms);
@@ -221,8 +236,10 @@ export default function TxAudioHealthBar({ voiceState }: Readonly<TxAudioHealthB
             />
           )}
         </div>
-        <span className={styles.transportPill}>
-          {health.udp_active ? t("txHealth.transportUdp") : t("txHealth.transportTcp")}
+        <span
+          className={`${styles.transportPill} ${transport === "fallback" ? styles.transportPillFallback : ""}`}
+        >
+          {t(transportLabels.pill)}
         </span>
         <ChevronDownIcon width={12} height={12} />
       </button>
@@ -320,10 +337,10 @@ export default function TxAudioHealthBar({ voiceState }: Readonly<TxAudioHealthB
                 <h4 className={styles.stageTitle}>{t("txHealth.stageTransport")}</h4>
                 <div className={styles.kvGrid}>
                   <span className={styles.kvLabel}>{t("txHealth.mode")}</span>
+                  <span className={styles.kvValue}>{t(transportLabels.full)}</span>
+                  <span className={styles.kvLabel}>{t("txHealth.autoFallbacks")}</span>
                   <span className={styles.kvValue}>
-                    {health.udp_active
-                      ? t("txHealth.transportUdpFull")
-                      : t("txHealth.transportTcpFull")}
+                    {health.udp_fallbacks} / {health.udp_recoveries}
                   </span>
                   <span className={styles.kvLabel}>{t("txHealth.udpTcpSent")}</span>
                   <span className={styles.kvValue}>
@@ -358,6 +375,14 @@ export default function TxAudioHealthBar({ voiceState }: Readonly<TxAudioHealthB
                   <span className={styles.kvValue}>{health.client_udp_good}</span>
                   <span className={styles.kvLabel}>{t("txHealth.udpPongs")}</span>
                   <span className={styles.kvValue}>{health.udp_pongs_received}</span>
+                  <span className={styles.kvLabel}>{t("txHealth.rxDecryptErrors")}</span>
+                  <span className={styles.kvValue}>{health.rx_decrypt_errors}</span>
+                  <span className={styles.kvLabel}>{t("txHealth.rxResyncs")}</span>
+                  <span className={styles.kvValue}>
+                    {health.rx_resyncs_requested} / {health.rx_resyncs_applied}
+                  </span>
+                  <span className={styles.kvLabel}>{t("txHealth.playbackRestarts")}</span>
+                  <span className={styles.kvValue}>{health.playback_restarts}</span>
                 </div>
               </div>
             </div>
@@ -378,10 +403,10 @@ export default function TxAudioHealthBar({ voiceState }: Readonly<TxAudioHealthB
                 className={styles.actionBtn}
                 data-testid={TID.txHealthToggleTcp}
                 disabled={busyAction !== null}
-                onClick={handleToggleTcp}
+                onClick={() => handleSetForceTcp(transport !== "tcp")}
               >
                 <ActivityIcon width={12} height={12} />
-                {health.udp_active ? t("txHealth.switchToTcp") : t("txHealth.switchToUdp")}
+                {t(transportLabels.action)}
               </button>
               <button
                 type="button"

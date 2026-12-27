@@ -68,6 +68,7 @@
     "qualityHint": "Höhere Bitrate bedeutet bessere Audioqualität, verbraucht aber mehr Bandbreite.",
     "audioPerPacket": "Audio pro Paket",
     "audioPerPacketHint": "Kleinere Werte verringern die Latenz, größere sind effizienter bei der Bandbreite.",
+    "bitrateCapHint": "Bei {{ms}} ms pro Paket ist die Bitrate auf {{max}} kb/s begrenzt, weil der Server größere Pakete verwirft. Wähle kürzere Pakete für eine höhere Bitrate.",
     "network": "Netzwerk",
     "forceTcpAudio": "TCP-Audio erzwingen",
     "forceTcpAudioHint": "Audio immer über den TCP-Tunnel statt über UDP senden. Sinnvoll, wenn du hinter einer strikten Firewall oder einem NAT sitzt, das UDP-Verkehr blockiert.",
