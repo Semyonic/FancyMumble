@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { rebaseFileServerUrl, useAppStore } from "../../../store";
+import { sharedFileUrls, useAppStore } from "../../../store";
 import type { FileAccessMode } from "../../../types";
 import { bytesToBase64, base64ToBytes } from "../../../utils/base64";
 import { formatBytes } from "../../../utils/format";
@@ -49,7 +49,7 @@ export function decodeFileAttachmentPayload(b64: string): FileAttachmentInfo | n
     if (typeof parsed?.url !== "string" || typeof parsed?.filename !== "string") {
       return null;
     }
-    return { ...parsed, url: rebaseFileServerUrl(parsed.url) };
+    return { ...parsed, url: sharedFileUrls(parsed.url)[0] };
   } catch {
     return null;
   }

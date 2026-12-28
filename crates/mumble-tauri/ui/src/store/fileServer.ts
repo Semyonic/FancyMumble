@@ -38,6 +38,34 @@ export function fileServerBaseUrl(): string | null {
   return `http://${host}:${DEFAULT_FILE_SERVER_PORT}`;
 }
 
+/** `rawUrl` at another address of the same server. */
+function atOrigin(rawUrl: string, origin: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const o = new URL(origin);
+    u.protocol = o.protocol;
+    u.hostname = o.hostname;
+    u.port = o.port;
+    u.username = "";
+    u.password = "";
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+/** The addresses to fetch a file from that was shared on this server, best one
+ *  first: the one we are connected to, then the one the server advertises.
+ *
+ *  The address in the link does not count.  It is the sender's, which may mean
+ *  nothing here, and it must not decide where our session token is sent. */
+export function sharedFileUrls(rawUrl: string): string[] {
+  const config = useAppStore.getState().fileServerConfig;
+  if (!config) return [rawUrl];
+  const origins = [fileServerBaseUrl(), config.baseUrl].filter((origin) => origin !== null);
+  return [...new Set(origins.map((origin) => atOrigin(rawUrl, origin)))];
+}
+
 /** Rebase a URL returned by the file-server plugin so its origin matches
  *  the current server override URL (e.g. `https://files.mumble.magical.rocks`).
  *  The plugin embeds its own internal origin in download URLs; when the HTTP
@@ -62,11 +90,7 @@ export function rebaseFileServerUrl(rawUrl: string): string {
     if (u.protocol !== internalUrl.protocol || u.host !== internalUrl.host) {
       return rawUrl;
     }
-    const o = new URL(target);
-    u.protocol = o.protocol;
-    u.hostname = o.hostname;
-    u.port = o.port;
-    return u.toString();
+    return atOrigin(rawUrl, target);
   } catch {
     return rawUrl;
   }

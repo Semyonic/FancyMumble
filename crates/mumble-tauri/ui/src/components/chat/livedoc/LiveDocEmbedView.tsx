@@ -15,7 +15,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { toVideoEmbedUrl, type LiveDocEmbedAttrs } from "./liveDocInsert";
 import { hashDocument, verifySignature } from "./liveDocSignature";
 import { useAppStore } from "../../../store";
-import { rebaseFileServerUrl } from "../../../store/fileServer";
+import { sharedFileUrls } from "../../../store/fileServer";
 import { base64ToBytes } from "../../../utils/base64";
 
 /** three.js is heavy (~600 KB); only pull it in when a model is on screen. */
@@ -57,7 +57,7 @@ function ModelEmbed({ attrs }: { attrs: LiveDocEmbedAttrs }) {
           config && config.maxFileSizeBytes > 0 ? config.maxFileSizeBytes : MODEL_MAX_DOWNLOAD_BYTES;
         const b64 = await invoke<string>("download_to_base64", {
           request: {
-            url: rebaseFileServerUrl(src),
+            url: sharedFileUrls(src)[0],
             credential,
             maxBytes,
           },

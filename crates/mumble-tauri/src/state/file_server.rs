@@ -320,6 +320,17 @@ fn detect_filename(req: &UploadRequest) -> String {
         .unwrap_or_else(|| "upload.bin".to_owned())
 }
 
+/// Where nobody answered and why.  Without the link: opened in a browser it only
+/// gives another, misleading error.
+fn no_answer(what: &str, error: &reqwest::Error) -> String {
+    let address = error.url().and_then(|url| Some(format!("{}:{}", url.host_str()?, url.port_or_known_default()?)));
+    let mut reason: &dyn std::error::Error = error;
+    while let Some(source) = reason.source() {
+        reason = source;
+    }
+    format!("{what} request failed: {} did not answer ({reason})", address.as_deref().unwrap_or("the file server"))
+}
+
 async fn read_error_body(resp: reqwest::Response) -> String {
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
@@ -461,7 +472,7 @@ async fn obtain_ticket(
         .bearer_auth(bearer)
         .send()
         .await
-        .map_err(|e| format!("auth request failed: {e}"))?;
+        .map_err(|e| no_answer("auth", &e))?;
 
     if !resp.status().is_success() {
         return Err(format!("pre-auth failed: {}", read_error_body(resp).await));
@@ -523,7 +534,7 @@ impl AppState {
 
         let resp = tokio::select! {
             result = send_fut => {
-                result.map_err(|e| format!("upload request failed: {e}"))?  
+                result.map_err(|e| no_answer("upload", &e))?  
             }
             () = cancel_token.cancelled() => {
                 return Err("upload cancelled".to_owned());
@@ -577,7 +588,7 @@ impl AppState {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| format!("upload request failed: {e}"))?;
+            .map_err(|e| no_answer("upload", &e))?;
 
         if !resp.status().is_success() {
             return Err(format!("upload failed: {}", read_error_body(resp).await));
@@ -622,7 +633,7 @@ impl AppState {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| format!("upload request failed: {e}"))?;
+            .map_err(|e| no_answer("upload", &e))?;
 
         if !resp.status().is_success() {
             return Err(format!("upload failed: {}", read_error_body(resp).await));
@@ -661,7 +672,7 @@ impl AppState {
             .get(download_url)
             .send()
             .await
-            .map_err(|e| format!("download request failed: {e}"))?;
+            .map_err(|e| no_answer("download", &e))?;
         if !resp.status().is_success() {
             return Err(format!("download failed: {}", read_error_body(resp).await));
         }
@@ -1010,7 +1021,7 @@ impl AppState {
             .get(download_url)
             .send()
             .await
-            .map_err(|e| format!("download request failed: {e}"))?;
+            .map_err(|e| no_answer("download", &e))?;
         if !resp.status().is_success() {
             return Err(format!("download failed: {}", read_error_body(resp).await));
         }
@@ -1048,6 +1059,17 @@ mod tests {
         reason = "tests panic on failure"
     )]
     use super::*;
+
+    #[tokio::test]
+    async fn an_unreachable_server_is_named_without_the_link() {
+        // Nothing listens on a port that was just given back.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/files/abc?hm=secret").parse().unwrap();
+        let credential = DownloadCredential::Session { value: "token".into() };
+        let error = obtain_ticket(&Client::new(), &url, "abc", &credential).await.unwrap_err();
+        assert!(error.starts_with(&format!("auth request failed: 127.0.0.1:{port} did not answer (")), "{error}");
+        assert!(!error.contains("/files/"), "{error}");
+    }
 
     #[test]
     fn parse_file_id_from_valid_url() {

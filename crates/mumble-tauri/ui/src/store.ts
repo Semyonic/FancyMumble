@@ -87,13 +87,14 @@ import {
 import i18next from "i18next";
 import {
   probeFileServerCapabilities,
-  rebaseFileServerUrl,
+  sharedFileUrls,
 } from "./store/fileServer";
 export {
   DEFAULT_FILE_SERVER_PORT,
   fileServerBaseUrl,
   probeFileServerCapabilities,
   rebaseFileServerUrl,
+  sharedFileUrls,
 } from "./store/fileServer";
 import type {
   PluginRegistryEntry,
@@ -1756,7 +1757,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         uploadId: uploadId ?? "",
       },
     });
-    return { ...resp, download_url: rebaseFileServerUrl(resp.download_url) };
+    // Not at our own address: the others may reach the server at another one.
+    return resp;
   },
 
   downloadFile: async ({ url, destPath, password }) => {
@@ -1767,13 +1769,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     } else if (cfg?.sessionJwt) {
       credential = { kind: "session", value: cfg.sessionJwt };
     }
-    return await invoke<number>("download_file", {
-      request: {
-        url,
-        destPath,
-        credential,
-      },
-    });
+    const addresses = sharedFileUrls(url);
+    for (;;) {
+      try {
+        return await invoke<number>("download_file", {
+          request: { url: addresses.shift(), destPath, credential },
+        });
+      } catch (e) {
+        // Only if nobody answered there; what the server says is final.
+        if (addresses.length === 0 || !String(e).includes("request failed")) throw e;
+        console.warn("file server not reachable, trying its other address:", e);
+      }
+    }
   },
 
   sendWebRtcSignal: async (targetSession, signalType, payload, serverId) => {

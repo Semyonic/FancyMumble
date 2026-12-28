@@ -1,2 +1,3 @@
-- Sürüm numarası artık görünüyor: açılış ekranında ve Settings'in sol altında.
-- Settings'e "Check for updates" düğmesi eklendi. Yeni sürüm varsa neyin değiştiğini gösterir ve kurmadan önce sorar.
+- Paylaşılan dosyalar artık herkeste iniyor. Önceden dosya, yükleyenin kullandığı sunucu adresinden isteniyordu; o adrese ulaşamayan kişi indiremiyordu.
+- Güvenlik: oturum anahtarı artık yalnızca bağlı olduğun sunucuya gönderiliyor, mesajdaki linkin gösterdiği adrese değil.
+- Dosya sunucusuna ulaşılamayınca hangi adresin neden cevap vermediği yazıyor.
