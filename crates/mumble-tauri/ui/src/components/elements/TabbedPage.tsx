@@ -20,6 +20,8 @@ interface TabbedPageProps<T extends string> {
   /** Optional content rendered in the sidebar between the heading and the tab
    *  list (e.g. a settings search box). */
   sidebarExtra?: ReactNode;
+  /** Optional content at the bottom of the sidebar. */
+  sidebarFooter?: ReactNode;
   children: ReactNode;
 }
 
@@ -33,6 +35,7 @@ export function TabbedPage<T extends string>({
   onBack,
   mainAreaClassName,
   sidebarExtra,
+  sidebarFooter,
   children,
 }: Readonly<TabbedPageProps<T>>) {
   const { t } = useTranslation("common");
@@ -69,6 +72,8 @@ export function TabbedPage<T extends string>({
             </li>
           ))}
         </ul>
+
+        {sidebarFooter && <div className={styles.sidebarFooter}>{sidebarFooter}</div>}
       </nav>
 
       <div className={mainCls}>

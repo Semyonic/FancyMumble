@@ -99,6 +99,10 @@
   justify-content: center;
 }
 
+.sidebarFooter {
+  margin-top: auto;
+}
+
 /* --- Main area -------------------------------------------------- */
 
 .mainArea {
@@ -146,6 +150,20 @@
   .tabList {
     flex-direction: row;
     gap: 4px;
+  }
+
+  .sidebarFooter {
+    display: flex;
+    align-items: center;
+    margin: 0 0 0 8px;
+  }
+
+  .sidebarFooter > * {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 4px;
+    white-space: nowrap;
   }
 
   .tabBtn {

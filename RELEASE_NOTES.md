@@ -1,3 +1,2 @@
-- Yankı engelleme Windows için güçlendirildi. Mikrofon ve hoparlör ayrı aygıtsa (örneğin USB mikrofon ve bilgisayarın kendi sesi) engelleme artık zamanla zayıflamıyor.
-- Ses kartı ara sıra geciktiğinde yankı engelleme baştan öğrenmek zorunda kalmıyor.
-- Windows'ta bir kez Settings → Audio → Echo Cancellation'ın açık olduğuna bakın: 27 Aralık sürümünden beri bir ses ayarı değiştirildiyse kapalı kalmış olabilir.
+- Sürüm numarası artık görünüyor: açılış ekranında ve Settings'in sol altında.
+- Settings'e "Check for updates" düğmesi eklendi. Yeni sürüm varsa neyin değiştiğini gösterir ve kurmadan önce sorar.

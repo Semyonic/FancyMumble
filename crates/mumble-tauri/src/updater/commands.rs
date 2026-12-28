@@ -3,10 +3,13 @@
 use super::manager::{UpdateInfo, UpdaterState};
 use super::window;
 use tauri::{Emitter, Manager};
-use tauri_plugin_updater::UpdaterExt;
+use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// Event channel for download progress, emitted to the updater window only.
 const PROGRESS_EVENT: &str = "updater://progress";
+
+/// Somebody waits for the answer, but unlike at startup nothing else does.
+const MANUAL_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -21,8 +24,7 @@ enum ProgressEvent {
 /// Returns `true` when an update is available *and* not on the user's
 /// skip list. A skipped version is treated identically to "no update".
 pub(super) async fn run_check(app: &tauri::AppHandle) -> Result<bool, String> {
-    let updater = app.updater().map_err(|e| e.to_string())?;
-    match updater.check().await.map_err(|e| e.to_string())? {
+    match find_update(app).await? {
         Some(update) => {
             let skipped = app
                 .try_state::<UpdaterState>()
@@ -41,6 +43,31 @@ pub(super) async fn run_check(app: &tauri::AppHandle) -> Result<bool, String> {
         }
         None => Ok(false),
     }
+}
+
+async fn find_update(app: &tauri::AppHandle) -> Result<Option<Update>, String> {
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    updater.check().await.map_err(|e| e.to_string())
+}
+
+/// "Check for updates" in the settings.  Opens the updater window, which asks
+/// before it installs, and returns the new version.  Also offers a version that
+/// was skipped before.
+#[tauri::command]
+pub(crate) async fn updater_check_now(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, UpdaterState>,
+) -> Result<Option<String>, String> {
+    let found = tokio::time::timeout(MANUAL_CHECK_TIMEOUT, find_update(&app))
+        .await
+        .map_err(|_| "no answer in time")??;
+    let Some(update) = found else {
+        return Ok(None);
+    };
+    let version = update.version.clone();
+    state.store(update);
+    window::open_updater_window(&app, false).map_err(|e| e.to_string())?;
+    Ok(Some(version))
 }
 
 /// Force a fresh update check from the bootstrapper UI.

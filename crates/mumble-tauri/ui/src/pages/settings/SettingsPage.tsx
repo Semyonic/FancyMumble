@@ -31,6 +31,8 @@ import { SettingsSearch } from "./SettingsSearch";
 import { getNotificationSounds, saveNotificationSounds } from "../../preferencesStorage";
 import { ProfilePreviewCard } from "./ProfilePreviewCard";
 import { loadPersonalization, savePersonalization, type PersonalizationData } from "../../personalizationStorage";
+import AppVersion from "../../components/elements/AppVersion";
+import { UpdateCheck } from "./UpdateCheck";
 import { TabbedPage, type TabDef } from "../../components/elements/TabbedPage";
 import {
   UserIcon, MicIcon, KeyboardIcon, KeyIcon, BellIcon, LockIcon,
@@ -682,6 +684,7 @@ export default function SettingsPage() {
       onTabChange={setTab}
       onBack={handleBack}
       mainAreaClassName={tab === "profile" ? styles.mainAreaWithPreview : undefined}
+      sidebarFooter={<><AppVersion /><UpdateCheck /></>}
       sidebarExtra={
         <SettingsSearch
           tabs={TABS}

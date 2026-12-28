@@ -15,6 +15,7 @@ import type { SavedServer, ServerPingResult, UserMode } from "../types";
 import ServerList from "../components/server/ServerList";
 import ServerEditSheet from "../components/server/ServerEditSheet";
 import PublicServerList from "../components/server/PublicServerList";
+import AppVersion from "../components/elements/AppVersion";
 import BrandLogo from "../components/elements/BrandLogo";
 import PasswordDialog from "../components/server/PasswordDialog";
 import { TID } from "../testids";
@@ -638,6 +639,8 @@ export default function ConnectPage() {
             </form>
           </>
         )}
+
+        <AppVersion />
       </div>
 
       <PasswordDialog

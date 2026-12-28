@@ -1,4 +1,11 @@
 {
+  "updateCheck": {
+    "check": "检查更新",
+    "checking": "正在检查...",
+    "current": "您使用的已是最新版本。",
+    "found": "版本 {{version}} 可供更新。",
+    "failed": "无法检查更新。请检查网络连接。"
+  },
   "localization": {
     "title": "语言与格式",
     "tab": "语言与格式"

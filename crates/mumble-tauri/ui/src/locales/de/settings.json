@@ -1,4 +1,11 @@
 ﻿{
+  "updateCheck": {
+    "check": "Nach Updates suchen",
+    "checking": "Suche läuft...",
+    "current": "Du hast die neueste Version.",
+    "found": "Version {{version}} ist verfügbar.",
+    "failed": "Die Suche nach Updates ist fehlgeschlagen. Besteht eine Internetverbindung?"
+  },
   "localization": {
     "title": "Sprache & Format",
     "tab": "Sprache & Format"

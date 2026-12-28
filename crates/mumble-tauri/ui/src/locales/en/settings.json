@@ -1,4 +1,11 @@
 ﻿{
+  "updateCheck": {
+    "check": "Check for updates",
+    "checking": "Checking...",
+    "current": "You have the latest version.",
+    "found": "Version {{version}} is available.",
+    "failed": "Could not check for updates. Is there an internet connection?"
+  },
   "localization": {
     "title": "Language & Format",
     "tab": "Language & Format"

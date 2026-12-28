@@ -817,6 +817,8 @@ macro_rules! all_command_handlers {
             #[cfg(not(target_os = "android"))]
             updater::commands::updater_check,
             #[cfg(not(target_os = "android"))]
+            updater::commands::updater_check_now,
+            #[cfg(not(target_os = "android"))]
             updater::commands::updater_pending,
             #[cfg(not(target_os = "android"))]
             updater::commands::updater_download_and_install,
