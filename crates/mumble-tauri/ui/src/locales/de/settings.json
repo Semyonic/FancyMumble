@@ -62,7 +62,7 @@
     "noiseSuppressionHint": "Reduziert Hintergrundgeräusche, bevor deine Stimme die Zuhörer erreicht.",
     "audioProcessing": "Audioverarbeitung",
     "echoCancellation": "Echounterdrückung",
-    "echoCancellationHint": "Einschalten, wenn du über Lautsprecher hörst, damit andere sich nicht selbst hören. Mit Kopfhörern besser ausgeschaltet lassen: Deine Stimme wird etwas leiser, während andere sprechen.",
+    "echoCancellationHint": "Entfernt aus deinem Mikrofon, was deine Lautsprecher wiedergeben, damit andere sich nicht selbst hören. Wenn du nur Kopfhörer benutzt, kannst du es ausschalten: Deine Stimme wird etwas leiser, während andere sprechen.",
     "autoGain": "Automatische Verstärkung",
     "autoGainHint": "Passt die Mikrofonlautstärke automatisch für gleichmäßige Pegel an.",
     "maxAmplification": "Maximale Verstärkung",

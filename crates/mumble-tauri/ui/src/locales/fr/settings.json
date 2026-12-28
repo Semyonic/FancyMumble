@@ -62,7 +62,7 @@
     "noiseSuppressionHint": "Atténue le bruit de fond avant que votre voix n'arrive à vos interlocuteurs.",
     "audioProcessing": "Traitement audio",
     "echoCancellation": "Suppression de l'écho",
-    "echoCancellationHint": "À activer si vous écoutez sur des haut-parleurs, pour que les autres ne s'entendent pas eux-mêmes. À laisser désactivée avec un casque : votre voix est légèrement atténuée pendant que les autres parlent.",
+    "echoCancellationHint": "Retire de votre microphone ce que diffusent vos haut-parleurs, pour que les autres ne s'entendent pas eux-mêmes. Si vous n'utilisez qu'un casque, vous pouvez la désactiver : votre voix est légèrement atténuée pendant que les autres parlent.",
     "autoGain": "Gain automatique",
     "autoGainHint": "Règle automatiquement le volume du microphone pour garder un niveau constant.",
     "maxAmplification": "Amplification maximale",

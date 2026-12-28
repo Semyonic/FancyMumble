@@ -1503,13 +1503,26 @@ mod voice_pipeline {
 
         #[cfg(not(target_os = "android"))]
         #[test]
-        fn echo_is_removed_only_when_asked_for() {
+        fn echo_is_removed_unless_switched_off() {
             let echo = Arc::default();
-            let off = AudioSettings::default();
-            let on = AudioSettings { echo_cancellation: true, ..off.clone() };
+            let on = AudioSettings::default();
+            assert!(on.echo_cancellation, "nobody should have to find the switch first");
+            let off = AudioSettings { echo_cancellation: false, ..on.clone() };
             assert!(off.needs_pipeline_restart(&on));
             let filters = |settings| build_outbound_filters(settings, 10, Some(&echo)).len();
             assert_eq!(filters(&on), filters(&off) + 1);
+        }
+
+        #[test]
+        fn settings_saved_before_the_echo_switch_existed_have_it_on() -> Result<(), serde_json::Error> {
+            let mut saved = serde_json::to_value(AudioSettings::default())?;
+            let _ = saved.as_object_mut().and_then(|all| all.remove("echo_cancellation"));
+            assert!(saved.get("echo_cancellation").is_none());
+            assert!(serde_json::from_value::<AudioSettings>(saved.clone())?.echo_cancellation);
+            saved["echo_cancellation"] = false.into();
+            let switched_off = serde_json::from_value::<AudioSettings>(saved)?;
+            assert!(!switched_off.echo_cancellation, "switched off stays off");
+            Ok(())
         }
 
         #[test]

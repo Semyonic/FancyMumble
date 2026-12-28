@@ -1050,9 +1050,10 @@ pub struct AudioSettings {
     /// Force audio to use TCP tunnel instead of UDP (e.g. behind strict NAT).
     #[serde(default)]
     pub force_tcp_audio: bool,
-    /// Remove what the speakers play from the microphone.  Off by default: with
-    /// headphones there is no echo, and it costs a little of one's own voice.
-    #[serde(default)]
+    /// Remove what the speakers play from the microphone.  On by default: the
+    /// one who causes an echo does not hear it, and so never looks for a switch.
+    /// With headphones it takes 1 to 2 dB of one's own voice while others talk.
+    #[serde(default = "AudioSettings::default_echo_cancellation")]
     pub echo_cancellation: bool,
 }
 
@@ -1073,6 +1074,9 @@ impl AudioSettings {
         20
     }
     pub(crate) fn default_noise_suppression() -> bool {
+        true
+    }
+    pub(crate) fn default_echo_cancellation() -> bool {
         true
     }
     pub(crate) fn default_volume() -> f32 {
@@ -1143,7 +1147,7 @@ impl Default for AudioSettings {
             output_volume: 1.0,
             auto_input_sensitivity: false,
             force_tcp_audio: false,
-            echo_cancellation: false,
+            echo_cancellation: true,
         }
     }
 }
