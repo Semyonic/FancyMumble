@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use mumble_protocol::audio::filter::AudioFilter;
 use mumble_protocol::audio::sample::AudioFrame;
@@ -23,9 +24,12 @@ const FRAME: usize = 480;
 /// Played audio that waits longer than this is of no use any more, 250 ms.
 const MAX_WAITING: usize = 12_000;
 /// How long to watch before concluding that more waits than necessary, 10 s.
-/// Without a reserve every late output callback shifts the reference, and AEC3
-/// has to start over.
-const DRIFT_FRAMES: u32 = 1_000;
+const WATCH_FRAMES: u32 = 1_000;
+/// This many frames without enough played audio within a second are not bad
+/// luck any more.
+const TOO_MANY_MISSING: u32 = 10;
+/// Samples around a position that [`between`] looks at.
+const NEIGHBOURS: usize = 4;
 
 pub(crate) struct EchoCanceller {
     /// Open microphones that want to know what is played.
@@ -36,58 +40,191 @@ pub(crate) struct EchoCanceller {
     engine: Mutex<Option<AudioProcessing>>,
 }
 
-struct Played {
-    waiting: VecDeque<f32>,
-    least_waiting: usize,
-    frames: u32,
+/// How fast a sound card really runs, seen from the system clock.
+///
+/// Every card has a clock of its own.  Two of them are easily 100 ppm apart,
+/// 5 samples per second, and AEC3 loses the echo when the reference moves.
+#[derive(Default)]
+struct Pace {
+    began: Option<Instant>,
+    /// Seconds since `began` of the last callback.
+    last: f64,
+    samples: u64,
+    /// When the current block ends, and its least late callback.
+    block: Option<(f64, Lateness)>,
+    /// What later blocks are compared with.
+    anchor: Option<Lateness>,
+    /// Seconds that the card loses per second.  Outlives a pause.
+    loses: f64,
+    /// How often audio was lost.
+    gaps: u32,
 }
 
-impl Default for Played {
-    fn default() -> Self {
-        Self { waiting: VecDeque::new(), least_waiting: usize::MAX, frames: 0 }
+/// How far the samples are behind the clock, in seconds.
+#[derive(Clone, Copy)]
+struct Lateness {
+    at: f64,
+    late: f64,
+}
+
+impl Pace {
+    /// A callback can only be late, never early.  Of this many seconds the
+    /// least late one tells the truth.
+    const BLOCK: f64 = 0.25;
+    /// Nothing for this long means that the card was stopped.
+    const PAUSE: f64 = 0.25;
+    /// A change by more than this is not the clock, audio was lost.
+    const LOST: f64 = 0.003;
+    const LEARN: f64 = 3.0;
+    const REMEMBER: f64 = 60.0;
+    /// More than any crystal is off.
+    const MOST: f64 = 0.001;
+
+    /// Count `samples` that the card took or delivered.  Returns how many it
+    /// has skipped since the last block, negative if they turned up after all.
+    fn count(&mut self, now: Instant, samples: usize) -> f64 {
+        let at = now.saturating_duration_since(*self.began.get_or_insert(now)).as_secs_f64();
+        if at - self.last > Self::PAUSE {
+            (self.block, self.anchor) = (None, None);
+        }
+        self.last = at;
+        self.samples += samples as u64;
+        let this = Lateness { at, late: at - self.samples as f64 / f64::from(RATE) };
+        let Some((end, least)) = &mut self.block else {
+            self.block = Some((at + Self::BLOCK, this));
+            return 0.0;
+        };
+        if at < *end {
+            if this.late < least.late {
+                *least = this;
+            }
+            return 0.0;
+        }
+        let least = *least;
+        self.block = Some((at + Self::BLOCK, this));
+        self.learn(least) * f64::from(RATE)
     }
+
+    fn learn(&mut self, block: Lateness) -> f64 {
+        let Some(anchor) = &mut self.anchor else {
+            self.anchor = Some(block);
+            return 0.0;
+        };
+        let span = block.at - anchor.at;
+        let lost = block.late - (anchor.late + self.loses * span);
+        if lost.abs() > Self::LOST {
+            anchor.late += lost;
+            self.gaps += 1;
+            return lost;
+        }
+        if span >= Self::LEARN {
+            self.loses = ((block.late - anchor.late) / span).clamp(-Self::MOST, Self::MOST);
+        }
+        if span >= Self::REMEMBER {
+            anchor.at += span / 2.0;
+            anchor.late += self.loses * span / 2.0;
+        }
+        0.0
+    }
+}
+
+/// What was played, read at the pace of the microphone.
+#[derive(Default)]
+struct Played {
+    waiting: VecDeque<f32>,
+    /// Where in `waiting` the next frame begins.
+    position: f64,
+    output: Pace,
+    microphone: Pace,
+    /// Frames read so far, and since the last look at `least_spare`.
+    frames: u32,
+    watched: u32,
+    least_spare: Option<f64>,
+    /// Frames that lacked played audio within this second, and how much at most.
+    missing: u32,
+    most_missing: f64,
 }
 
 impl Played {
-    fn push(&mut self, samples: &[f32]) {
+    fn push(&mut self, now: Instant, samples: &[f32]) {
+        self.position -= self.output.count(now, samples.len());
         self.waiting.extend(samples.iter().map(|s| if s.is_finite() { *s } else { 0.0 }));
         let excess = self.waiting.len().saturating_sub(MAX_WAITING);
-        let _ = self.waiting.drain(..excess);
+        self.forget(excess);
     }
 
-    /// The next 10 ms, at the pace of the microphone.
+    fn forget(&mut self, samples: usize) {
+        let _ = self.waiting.drain(..samples);
+        self.position -= samples as f64;
+    }
+
+    /// The next 10 ms.
     ///
-    /// The sound card takes audio in larger pieces, so some of it waits here.
-    /// If too little does, one whole frame of silence shifts everything back
-    /// once, instead of a few samples again and again: AEC3 has to find the
-    /// delay again after every shift.  The same goes for the opposite case,
-    /// when the output's clock is faster than the microphone's.
-    fn next_frame(&mut self) -> [f32; FRAME] {
+    /// AEC3 has to find the echo again whenever the reference moves against
+    /// the microphone.  So a sound card that asks for more a little late
+    /// leaves a gap, and what arrives afterwards still belongs where it does.
+    fn next_frame(&mut self, now: Instant) -> [f32; FRAME] {
+        self.position += self.microphone.count(now, FRAME);
+        let step = 1.0 + self.microphone.loses - self.output.loses;
+        let length = FRAME as f64 * step;
+        self.keep_distance(self.waiting.len() as f64 - (self.position + length + NEIGHBOURS as f64));
+
         let mut frame = [0.0; FRAME];
-        if self.waiting.len() < FRAME {
-            self.restart_watch();
-            return frame;
+        for (i, sample) in frame.iter_mut().enumerate() {
+            *sample = between(&self.waiting, self.position + i as f64 * step);
         }
-        for (to, from) in frame.iter_mut().zip(self.waiting.drain(..FRAME)) {
-            *to = from;
-        }
-        self.least_waiting = self.least_waiting.min(self.waiting.len());
-        self.frames += 1;
-        if self.frames >= DRIFT_FRAMES {
-            // All of it at once.  After the microphone lost some audio this can
-            // be a lot, and while the reference lags behind the echo nothing is
-            // removed at all.
-            let needless = (self.least_waiting / FRAME).saturating_sub(1) * FRAME;
-            let _ = self.waiting.drain(..needless);
-            self.restart_watch();
-        }
+        self.position += length;
+        self.forget((self.position.max(0.0) as usize).min(self.waiting.len()));
         frame
     }
 
-    fn restart_watch(&mut self) {
-        self.least_waiting = usize::MAX;
-        self.frames = 0;
+    /// Move the position only if there is too little or too much for good.
+    fn keep_distance(&mut self, spare: f64) {
+        self.frames = self.frames.saturating_add(1);
+        self.watched += 1;
+        self.least_spare = Some(self.least_spare.map_or(spare, |least| least.min(spare)));
+        if spare < 0.0 {
+            self.missing += 1;
+            self.most_missing = self.most_missing.max(-spare);
+            // During the first second it is still open how much is needed.
+            if self.frames < 100 || self.missing >= TOO_MANY_MISSING {
+                self.position -= self.most_missing + 96.0;
+                self.restart_watch();
+            }
+        }
+        if self.watched.is_multiple_of(100) {
+            (self.missing, self.most_missing) = (0, 0.0);
+        }
+        if self.watched >= WATCH_FRAMES {
+            let frame = FRAME as f64;
+            if let Some(least) = self.least_spare.filter(|least| *least > 2.0 * frame) {
+                self.position += least - frame;
+            }
+            self.restart_watch();
+        }
     }
+
+    fn restart_watch(&mut self) {
+        self.watched = 0;
+        self.least_spare = None;
+        (self.missing, self.most_missing) = (0, 0.0);
+    }
+
+    /// Forget what was played, but not the clocks.
+    fn restart(&mut self) {
+        let clock = |pace: &Pace| Pace { loses: pace.loses, ..Pace::default() };
+        *self = Self { output: clock(&self.output), microphone: clock(&self.microphone), ..Self::default() };
+    }
+}
+
+/// The signal between two samples, on a cubic curve; silence where nothing is known.
+fn between(samples: &VecDeque<f32>, position: f64) -> f32 {
+    if position < 0.0 || position as usize + NEIGHBOURS > samples.len() {
+        return 0.0;
+    }
+    let (first, x) = (position as usize, position.fract() as f32);
+    let [a, b, c, d] = std::array::from_fn(|i| samples[first + i]);
+    b + 0.5 * x * (c - a + x * (2.0 * a - 5.0 * b + 4.0 * c - d + x * (3.0 * (b - c) + d - a)))
 }
 
 impl Default for EchoCanceller {
@@ -105,8 +242,12 @@ impl Default for EchoCanceller {
 impl EchoCanceller {
     /// Record 48 kHz mono audio that is about to be played.
     pub(crate) fn played(&self, samples: &[f32]) {
+        self.played_at(Instant::now(), samples);
+    }
+
+    fn played_at(&self, now: Instant, samples: &[f32]) {
         if self.listeners.load(Ordering::Relaxed) > 0 {
-            self.played.lock().unwrap_or_else(PoisonError::into_inner).push(samples);
+            self.played.lock().unwrap_or_else(PoisonError::into_inner).push(now, samples);
         }
     }
 
@@ -122,12 +263,12 @@ impl EchoCanceller {
         EchoFilter { shared: Arc::clone(self), enabled: true, started: false }
     }
 
-    fn remove_echo(&self, microphone: &mut [f32]) {
+    fn remove_echo(&self, now: Instant, microphone: &mut [f32]) {
         // The engine remembers: one NaN would silence every microphone after it.
         for sample in microphone.iter_mut().filter(|s| !s.is_finite()) {
             *sample = 0.0;
         }
-        let mut played = self.played.lock().unwrap_or_else(PoisonError::into_inner).next_frame();
+        let mut played = self.played.lock().unwrap_or_else(PoisonError::into_inner).next_frame(now);
         let mut engine = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(engine) = engine.as_mut() else {
             return;
@@ -184,9 +325,32 @@ pub(crate) struct EchoFilter {
     started: bool,
 }
 
+impl EchoFilter {
+    fn process_at(&mut self, now: Instant, frame: &mut AudioFrame) {
+        if !self.started {
+            self.started = true;
+            // Opening the microphone takes up to seconds for Bluetooth.  What
+            // was played meanwhile would make the reference lag behind.
+            self.shared.played.lock().unwrap_or_else(PoisonError::into_inner).restart();
+        }
+        for microphone in frame.as_f32_samples_mut().as_chunks_mut::<FRAME>().0 {
+            self.shared.remove_echo(now, microphone);
+        }
+    }
+}
+
 impl Drop for EchoFilter {
     fn drop(&mut self) {
         let _ = self.shared.listeners.fetch_sub(1, Ordering::Relaxed);
+        let played = self.shared.played.lock().unwrap_or_else(PoisonError::into_inner);
+        tracing::info!(
+            "echo cancellation: over {} s the output clock was {:+.0} ppm off with {} gaps, the microphone clock {:+.0} ppm with {} gaps",
+            played.frames / 100,
+            played.output.loses * -1e6,
+            played.output.gaps,
+            played.microphone.loses * -1e6,
+            played.microphone.gaps,
+        );
     }
 }
 
@@ -196,15 +360,7 @@ impl AudioFilter for EchoFilter {
     }
 
     fn process(&mut self, frame: &mut AudioFrame) -> Result<()> {
-        if !self.started {
-            self.started = true;
-            // Opening the microphone takes up to seconds for Bluetooth.  What
-            // was played meanwhile would make the reference lag behind.
-            *self.shared.played.lock().unwrap_or_else(PoisonError::into_inner) = Played::default();
-        }
-        for microphone in frame.as_f32_samples_mut().as_chunks_mut::<FRAME>().0 {
-            self.shared.remove_echo(microphone);
-        }
+        self.process_at(Instant::now(), frame);
         Ok(())
     }
 
@@ -223,6 +379,7 @@ impl AudioFilter for EchoFilter {
 mod tests {
     use super::*;
     use mumble_protocol::audio::sample::AudioFormat;
+    use std::time::Duration;
 
     /// Repeatable noise that swells and fades like syllables.
     fn babble(samples: usize, mut seed: u32) -> Vec<f32> {
@@ -243,74 +400,107 @@ mod tests {
         (0..played.len()).map(|i| 0.4 * at(i, 0) + 0.2 * at(i, 310) - 0.1 * at(i, 1_270)).collect()
     }
 
-    /// Let the sound card take `burst` samples at a time and clean `microphone`,
-    /// except for the frames that `lost` says never arrive.
-    fn clean_with_losses(
-        canceller: &Arc<EchoCanceller>,
-        played: &[f32],
-        microphone: &[f32],
+    /// What the two sound cards do, in seconds unless noted.
+    struct Cards {
+        /// Samples that the output takes at a time.
         burst: usize,
-        lost: impl Fn(usize) -> bool,
-    ) -> Vec<f32> {
+        /// Samples that the output really plays per second.
+        rate: f64,
+        /// How late the output callback for this moment comes.
+        late: fn(f64) -> f64,
+        /// Whether this microphone frame never arrives.
+        lost: fn(usize) -> bool,
+    }
+
+    const CARDS: Cards = Cards { burst: 480, rate: 48_000.0, late: |_| 0.0, lost: |_| false };
+
+    /// Clean `microphone` while `cards` play `played`; lost frames stay as they are.
+    fn clean(canceller: &Arc<EchoCanceller>, played: &[f32], microphone: &[f32], cards: &Cards) -> Vec<f32> {
         let mut filter = canceller.filter();
-        let mut bursts = played.chunks(burst);
+        let begin = Instant::now();
+        let after = |seconds: f64| begin + Duration::from_secs_f64(seconds);
+        let mut bursts = played.chunks(cards.burst);
         let mut taken = 0;
         let mut out = Vec::new();
         for (n, frame) in microphone.as_chunks::<FRAME>().0.iter().enumerate() {
-            while taken <= n * FRAME {
-                bursts.next().into_iter().for_each(|b| canceller.played(b));
-                taken += burst;
+            let now = (n + 1) as f64 * 0.01;
+            loop {
+                let due = taken as f64 / cards.rate;
+                let due = due + (cards.late)(due);
+                if due > now {
+                    break;
+                }
+                bursts.next().into_iter().for_each(|b| canceller.played_at(after(due), b));
+                taken += cards.burst;
             }
-            if lost(n) {
+            if (cards.lost)(n) {
                 out.extend_from_slice(frame);
                 continue;
             }
             let data = frame.iter().flat_map(|s| s.to_ne_bytes()).collect();
             let mut frame = AudioFrame { data, format: AudioFormat::MONO_48KHZ_F32, sequence: 0, is_silent: false };
-            assert!(filter.process(&mut frame).is_ok());
+            filter.process_at(after(now), &mut frame);
             out.extend_from_slice(frame.as_f32_samples());
         }
         out
-    }
-
-    fn clean(canceller: &Arc<EchoCanceller>, played: &[f32], microphone: &[f32], burst: usize) -> Vec<f32> {
-        clean_with_losses(canceller, played, microphone, burst, |_| false)
     }
 
     fn level(samples: &[f32]) -> f32 {
         10.0 * (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32 + 1e-12).log10()
     }
 
+    /// By how many dB the echo is reduced from second `from` on.
+    fn removed(seconds: usize, from: usize, echo: impl Fn(&[f32]) -> Vec<f32>, cards: &Cards) -> f32 {
+        let played = babble(seconds * 48_000, 1);
+        let microphone = echo(&played);
+        let out = clean(&Arc::default(), &played, &microphone, cards);
+        let late = from * 48_000..;
+        level(&microphone[late.clone()]) - level(&out[late])
+    }
+
     #[test]
     fn what_the_speakers_play_is_removed_from_the_microphone() {
-        let played = babble(8 * 48_000, 1);
-        let microphone = echo_of(&played);
         for burst in [480, 1_114] {
-            let out = clean(&Arc::default(), &played, &microphone, burst);
-            let late = 4 * 48_000..;
-            let removed = level(&microphone[late.clone()]) - level(&out[late]);
+            let removed = removed(8, 4, echo_of, &Cards { burst, ..CARDS });
             assert!(removed > 25.0, "only {removed:.0} dB with bursts of {burst}");
         }
     }
 
     #[test]
-    fn a_microphone_that_opens_slowly_or_loses_audio_is_followed() {
-        for (what, seconds, lost) in [("opened late", 8, 0..30), ("hiccup", 25, 300..312)] {
-            let played = babble((seconds + 4) * 48_000, 1);
-            let microphone = echo_of(&played);
-            let out = clean_with_losses(&Arc::default(), &played, &microphone, 1_114, |n| lost.contains(&n));
-            let late = seconds * 48_000..;
-            let removed = level(&microphone[late.clone()]) - level(&out[late]);
-            assert!(removed > 25.0, "{what}: only {removed:.0} dB");
+    fn sound_cards_with_different_clocks_do_not_bring_the_echo_back() {
+        for ppm in [-200.0, -60.0, 60.0, 200.0] {
+            let faster = 1.0 + ppm * 1e-6;
+            let echo = |played: &[f32]| {
+                let echo: VecDeque<f32> = echo_of(played).into();
+                (0..echo.len()).map(|i| between(&echo, i as f64 * faster)).collect()
+            };
+            let removed = removed(25, 10, echo, &Cards { burst: 1_114, rate: 48_000.0 * faster, ..CARDS });
+            assert!(removed > 35.0, "{ppm} ppm: only {removed:.0} dB");
         }
+    }
+
+    #[test]
+    fn a_sound_card_that_asks_late_now_and_then_does_not_bring_the_echo_back() {
+        // For the first time when the echo is long gone.
+        let late = |at: f64| if at > 12.0 && at % 2.0 < 0.01 { 0.025 } else { 0.001 * (at * 700.0).sin().abs() };
+        let removed = removed(17, 12, echo_of, &Cards { late, ..CARDS });
+        assert!(removed > 20.0, "only {removed:.0} dB");
+    }
+
+    #[test]
+    fn a_microphone_that_opens_slowly_or_loses_audio_is_followed() {
+        let opened_late = removed(12, 8, echo_of, &Cards { burst: 1_114, lost: |n| n < 30, ..CARDS });
+        assert!(opened_late > 25.0, "opened late: only {opened_late:.0} dB");
+        let hiccup = removed(12, 7, echo_of, &Cards { burst: 1_114, lost: |n| (500..506).contains(&n), ..CARDS });
+        assert!(hiccup > 25.0, "hiccup: only {hiccup:.0} dB");
     }
 
     #[test]
     fn a_broken_sample_does_not_silence_the_microphone_for_good() {
         let voice = babble(3 * 48_000, 7);
         let canceller = Arc::default();
-        let _ = clean(&canceller, &[f32::INFINITY; FRAME], &[f32::NAN; FRAME], 480);
-        let out = clean(&canceller, &[0.0; FRAME], &voice, 480);
+        let _ = clean(&canceller, &[f32::INFINITY; FRAME], &[f32::NAN; FRAME], &CARDS);
+        let out = clean(&canceller, &[0.0; FRAME], &voice, &CARDS);
         let change = level(&out[48_000..]) - level(&voice[48_000..]);
         assert!(change.abs() < 1.5, "changed by {change:.1} dB");
     }
@@ -318,7 +508,7 @@ mod tests {
     #[test]
     fn ones_own_voice_stays_when_nothing_is_played() {
         let voice = babble(4 * 48_000, 7);
-        let out = clean(&Arc::default(), &vec![0.0; voice.len()], &voice, 480);
+        let out = clean(&Arc::default(), &vec![0.0; voice.len()], &voice, &CARDS);
         let change = level(&out[48_000..]) - level(&voice[48_000..]);
         assert!(change.abs() < 1.5, "changed by {change:.1} dB");
     }
@@ -339,25 +529,44 @@ mod tests {
         assert_eq!(waiting(), FRAME);
     }
 
-    #[test]
-    fn a_missing_piece_shifts_everything_by_a_whole_frame() {
-        let mut played = Played::default();
-        played.push(&[0.1; FRAME - 1]);
-        assert!(played.next_frame().iter().all(|s| *s == 0.0));
-        played.push(&[0.1; 1]);
-        assert!(played.next_frame().iter().all(|s| *s == 0.1), "nothing was lost");
+    /// Count 10 ms at a time, `late(n)` seconds after the clock says so.
+    fn paced(ppm: f64, frames: std::ops::Range<u32>, late: impl Fn(u32) -> f64) -> (Pace, f64) {
+        let (begin, mut pace, mut lost) = (Instant::now(), Pace::default(), 0.0);
+        for n in frames {
+            let at = f64::from(n) * 0.01 / (1.0 + ppm * 1e-6) + late(n);
+            lost += pace.count(begin + Duration::from_secs_f64(at), FRAME);
+        }
+        (pace, lost)
     }
 
     #[test]
-    fn audio_that_piles_up_is_dropped() {
-        let mut played = Played::default();
-        played.push(&[0.1; 5 * FRAME]);
-        for _ in 0..DRIFT_FRAMES {
-            played.push(&[0.1; FRAME]);
-            let _ = played.next_frame();
+    fn the_clock_of_a_sound_card_is_measured_in_spite_of_late_callbacks() {
+        for ppm in [-150.0, 0.0, 40.0] {
+            let (pace, lost) = paced(ppm, 0..12_000, |n| f64::from(n * 7 % 11) * 0.0008);
+            assert!((pace.loses * 1e6 + ppm).abs() < 5.0, "{ppm} ppm measured as {:.0}", -pace.loses * 1e6);
+            assert_eq!(lost, 0.0);
         }
-        assert_eq!(played.waiting.len(), FRAME);
-        played.push(&vec![0.1; 10 * MAX_WAITING]);
+    }
+
+    #[test]
+    fn lost_audio_is_not_mistaken_for_a_slow_clock() {
+        let (pace, lost) = paced(0.0, 0..3_000, |n| if n < 1_200 { 0.0 } else { 0.02 });
+        assert!((lost - 960.0).abs() < 1.0, "{lost} samples");
+        assert!(pace.loses.abs() < 2e-6);
+    }
+
+    #[test]
+    fn played_audio_does_not_pile_up() {
+        let begin = Instant::now();
+        let mut played = Played::default();
+        played.push(begin, &[0.1; 5 * FRAME]);
+        for n in 1..=WATCH_FRAMES {
+            let now = begin + Duration::from_millis(u64::from(n) * 10);
+            played.push(now, &[0.1; FRAME]);
+            let _ = played.next_frame(now);
+        }
+        assert!(played.waiting.len() < 2 * FRAME, "{} samples wait", played.waiting.len());
+        played.push(begin, &vec![0.1; 10 * MAX_WAITING]);
         assert_eq!(played.waiting.len(), MAX_WAITING);
     }
 }
