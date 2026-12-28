@@ -133,14 +133,18 @@ mod tests {
     }
 
     /// Builds of this fork have to find each other, not upstream's releases.
+    /// The Mac app is published later than the Windows one, with its own list.
     #[test]
     fn updates_come_from_this_fork() {
-        let config: serde_json::Value =
-            serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
-        let endpoints = config["plugins"]["updater"]["endpoints"].as_array().unwrap();
-        assert_eq!(endpoints.len(), 1);
-        let endpoint = endpoints[0].as_str().unwrap();
-        assert!(endpoint.starts_with("https://github.com/Semyonic/FancyMumble/"), "{endpoint}");
+        const RELEASE: &str = "https://github.com/Semyonic/FancyMumble/releases/latest/download/";
+        for (config, list) in [
+            (include_str!("../../tauri.conf.json"), "latest.json"),
+            (include_str!("../../tauri.macos.conf.json"), "latest-mac.json"),
+        ] {
+            let config: serde_json::Value = serde_json::from_str(config).unwrap();
+            let endpoints = &config["plugins"]["updater"]["endpoints"];
+            assert_eq!(*endpoints, serde_json::json!([format!("{RELEASE}{list}")]));
+        }
     }
 
     /// Spec 7: Deck builds must not offer upstream releases through the

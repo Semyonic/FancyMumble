@@ -1,6 +1,7 @@
-# Builds, signs and publishes the fork for Windows and macOS.  Installed apps
-# find the release on their next start and update themselves, so every push here
-# reaches them once the tests pass.
+# Builds, signs and publishes the fork for Windows.  Installed apps find the
+# release on their next start and update themselves, so every push here reaches
+# them once the tests pass.  scripts/release-mac.sh adds the Mac app: GitHub's
+# Mac machines were out of capacity for hours.
 #
 # Do not rename this file: the version comes from github.run_number, which starts
 # over with a new file, and apps do not install a lower version.
@@ -143,143 +144,34 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  mac:
-    name: App (macOS arm64)
-    needs: version
-    # An Intel machine that builds for Apple Silicon: the arm64 machines are a
-    # separate pool that was out of capacity for whole releases.
-    runs-on: macos-15-intel
-    timeout-minutes: 120
-    env:
-      TARGET: aarch64-apple-darwin
-      # SHA-1 of the self-signed certificate.  macOS ties the microphone
-      # permission to it: with another certificate everybody is asked again.
-      SIGNING_IDENTITY: 2A84114FE313158F7946AB4F95D90B89A1C14F44
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: mac-app
-          workspaces: |
-            .
-            crates/signal-bridge
-
-      - name: Install protoc
-        run: brew install protobuf
-
-      - name: Install Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: crates/mumble-tauri/ui/package-lock.json
-
-      - name: Install npm dependencies
-        working-directory: crates/mumble-tauri/ui
-        run: npm ci
-
-      - name: Install Tauri CLI
-        uses: taiki-e/install-action@v2
-        with:
-          tool: tauri-cli
-
-      - name: Import signing certificate
-        env:
-          CERTIFICATE: ${{ secrets.FORK_MAC_CERTIFICATE }}
-          CERTIFICATE_PASSWORD: ${{ secrets.FORK_MAC_CERTIFICATE_PASSWORD }}
-        run: |
-          set -euo pipefail
-          keychain="$RUNNER_TEMP/build.keychain-db"
-          password=$(openssl rand -hex 16)
-          security create-keychain -p "$password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$password" "$keychain"
-          base64 --decode <<<"$CERTIFICATE" > "$RUNNER_TEMP/certificate.p12"
-          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          rm "$RUNNER_TEMP/certificate.p12"
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
-          # codesign only finds an untrusted certificate through this list.
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-
-      # The build script of the app would build this for the machine it runs on.
-      - name: Build signal-bridge
-        working-directory: crates/signal-bridge
-        run: |
-          cargo build --release --target "$TARGET"
-          mkdir -p ../mumble-tauri/signal-bridge
-          cp "target/$TARGET/release/libsignal_bridge.dylib" ../mumble-tauri/signal-bridge/
-
-      - name: Build app
-        working-directory: crates/mumble-tauri
-        env:
-          SKIP_SIGNAL_BRIDGE: "1"
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.FORK_UPDATER_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.FORK_UPDATER_KEY_PASSWORD }}
-          VERSION: ${{ needs.version.outputs.version }}
-        run: >-
-          cargo tauri build --bundles app --target "$TARGET"
-          --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":true,\"macOS\":{\"signingIdentity\":\"$SIGNING_IDENTITY\"}}}"
-
-      - name: Check signature and name the archive
-        working-directory: target/aarch64-apple-darwin/release/bundle/macos
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          codesign --verify --deep --strict FancyMumble.app
-          for binary in FancyMumble.app/Contents/MacOS/* FancyMumble.app/Contents/Resources/signal-bridge/*.dylib; do
-            test "$(lipo -archs "$binary")" = arm64
-          done
-          leaf=$(tr '[:upper:]' '[:lower:]' <<<"$SIGNING_IDENTITY")
-          codesign --verify -R "=identifier \"com.fancymumble.app\" and certificate leaf = H\"$leaf\"" FancyMumble.app
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' FancyMumble.app/Contents/Info.plist)" = "$VERSION"
-          mv FancyMumble.app.tar.gz "FancyMumble_${VERSION}_aarch64.app.tar.gz"
-          mv FancyMumble.app.tar.gz.sig "FancyMumble_${VERSION}_aarch64.app.tar.gz.sig"
-
-      - name: Upload app
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos
-          path: target/aarch64-apple-darwin/release/bundle/macos/FancyMumble_*
-          if-no-files-found: error
-          retention-days: 14
-
-  # Only runs when the tests and both builds passed.
+  # Only runs when the tests and the installer build both passed.
   release:
     name: Publish release
-    needs: [version, test, installer, mac]
+    needs: [version, test, installer]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v6
 
-      - name: Download builds
+      - name: Download installer
         uses: actions/download-artifact@v4
         with:
+          name: windows
           path: dist
-          merge-multiple: true
 
       - name: Install minisign
         run: sudo apt-get update -q && sudo apt-get install -yq minisign
 
       # A file that installed apps would refuse must not be announced to them.
-      - name: Check update signatures
+      - name: Check update signature
         working-directory: dist
         run: |
           set -euo pipefail
           key=$(jq -er '.plugins.updater.pubkey' ../crates/mumble-tauri/tauri.conf.json | base64 --decode | tail -n 1)
-          for file in *-setup.exe *.app.tar.gz; do
-            base64 --decode "$file.sig" > "$RUNNER_TEMP/minisig"
-            minisign -Vm "$file" -x "$RUNNER_TEMP/minisig" -P "$key"
-          done
+          file=$(ls ./*-setup.exe)
+          base64 --decode "$file.sig" > "$RUNNER_TEMP/minisig"
+          minisign -Vm "$file" -x "$RUNNER_TEMP/minisig" -P "$key"
 
       - name: Create release
         env:
@@ -292,19 +184,14 @@ jobs:
           tag="v$VERSION"
           url="https://github.com/$GH_REPO/releases/download/$tag"
           win=$(cd dist; ls ./*-setup.exe | xargs basename)
-          mac=$(cd dist; ls ./*.app.tar.gz | xargs basename)
           jq -n \
             --arg version "$VERSION" \
             --arg notes "$(head -n 1 <<<"$COMMIT_MESSAGE")" \
             --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg win_url "$url/$win" --rawfile win_sig "dist/$win.sig" \
-            --arg mac_url "$url/$mac" --rawfile mac_sig "dist/$mac.sig" \
             '{
               version: $version, notes: $notes, pub_date: $date,
-              platforms: {
-                "windows-x86_64": {url: $win_url, signature: ($win_sig | rtrimstr("\n"))},
-                "darwin-aarch64": {url: $mac_url, signature: ($mac_sig | rtrimstr("\n"))}
-              }
+              platforms: {"windows-x86_64": {url: $win_url, signature: ($win_sig | rtrimstr("\n"))}}
             }' > latest.json
           cat > notes.md <<NOTES
           Kurulu uygulamalar bu sürümü bir sonraki açılışta kendiliğinden kurar.
@@ -314,14 +201,12 @@ jobs:
           2. "Bilinmeyen yayıncı" uyarısı çıkarsa: Ek bilgi → Yine de çalıştır.
 
           **İlk kurulum, Mac (Apple Silicon)**
-          1. \`$mac\` dosyasını aç, FancyMumble'ı Uygulamalar klasörüne taşı.
+          1. \`.app.tar.gz\` dosyasını aç, FancyMumble'ı Uygulamalar klasörüne taşı.
+             Dosya Windows sürümünden birkaç dakika sonra eklenir.
           2. macOS engellerse: Sistem Ayarları → Gizlilik ve Güvenlik → Yine de Aç.
 
-          SHA-256
-          \`\`\`
-          $(cd dist; sha256sum "$win" "$mac")
-          \`\`\`
+          SHA-256 (Windows): \`$(sha256sum "dist/$win" | cut -d' ' -f1)\`
           NOTES
-          gh release create "$tag" "dist/$win" "dist/$mac" latest.json \
+          gh release create "$tag" "dist/$win" latest.json \
             --target "$GITHUB_SHA" --latest \
             --title "FancyMumble $VERSION" --notes-file notes.md

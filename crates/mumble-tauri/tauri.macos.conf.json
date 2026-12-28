@@ -9,5 +9,10 @@
       "signingIdentity": "-",
       "entitlements": "./Entitlements.plist"
     }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/Semyonic/FancyMumble/releases/latest/download/latest-mac.json"]
+    }
   }
 }
