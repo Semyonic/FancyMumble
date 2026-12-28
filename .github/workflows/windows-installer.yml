@@ -146,9 +146,12 @@ jobs:
   mac:
     name: App (macOS arm64)
     needs: version
-    runs-on: macos-latest
-    timeout-minutes: 90
+    # An Intel machine that builds for Apple Silicon: the arm64 machines are a
+    # separate pool that was out of capacity for whole releases.
+    runs-on: macos-15-intel
+    timeout-minutes: 120
     env:
+      TARGET: aarch64-apple-darwin
       # SHA-1 of the self-signed certificate.  macOS ties the microphone
       # permission to it: with another certificate everybody is asked again.
       SIGNING_IDENTITY: 2A84114FE313158F7946AB4F95D90B89A1C14F44
@@ -157,6 +160,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -203,23 +208,35 @@ jobs:
           # codesign only finds an untrusted certificate through this list.
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
 
+      # The build script of the app would build this for the machine it runs on.
+      - name: Build signal-bridge
+        working-directory: crates/signal-bridge
+        run: |
+          cargo build --release --target "$TARGET"
+          mkdir -p ../mumble-tauri/signal-bridge
+          cp "target/$TARGET/release/libsignal_bridge.dylib" ../mumble-tauri/signal-bridge/
+
       - name: Build app
         working-directory: crates/mumble-tauri
         env:
+          SKIP_SIGNAL_BRIDGE: "1"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.FORK_UPDATER_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.FORK_UPDATER_KEY_PASSWORD }}
           VERSION: ${{ needs.version.outputs.version }}
         run: >-
-          cargo tauri build --bundles app
+          cargo tauri build --bundles app --target "$TARGET"
           --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":true,\"macOS\":{\"signingIdentity\":\"$SIGNING_IDENTITY\"}}}"
 
       - name: Check signature and name the archive
-        working-directory: target/release/bundle/macos
+        working-directory: target/aarch64-apple-darwin/release/bundle/macos
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
           codesign --verify --deep --strict FancyMumble.app
+          for binary in FancyMumble.app/Contents/MacOS/* FancyMumble.app/Contents/Resources/signal-bridge/*.dylib; do
+            test "$(lipo -archs "$binary")" = arm64
+          done
           leaf=$(tr '[:upper:]' '[:lower:]' <<<"$SIGNING_IDENTITY")
           codesign --verify -R "=identifier \"com.fancymumble.app\" and certificate leaf = H\"$leaf\"" FancyMumble.app
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' FancyMumble.app/Contents/Info.plist)" = "$VERSION"
@@ -230,7 +247,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: target/release/bundle/macos/FancyMumble_*
+          path: target/aarch64-apple-darwin/release/bundle/macos/FancyMumble_*
           if-no-files-found: error
           retention-days: 14
 
