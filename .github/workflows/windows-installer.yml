@@ -152,7 +152,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      # With all tags: what is new is counted from the last release.
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Download installer
         uses: actions/download-artifact@v4
@@ -178,15 +181,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.version.outputs.version }}
-          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           set -euo pipefail
           tag="v$VERSION"
           url="https://github.com/$GH_REPO/releases/download/$tag"
           win=$(cd dist; ls ./*-setup.exe | xargs basename)
+          # RELEASE_NOTES.md if it was written for this release, else the commits.
+          last=$(git describe --tags --abbrev=0 --match 'v*')
+          if git diff --quiet "$last" -- RELEASE_NOTES.md; then
+            changes=$(git log --reverse --format='- %s' "$last..HEAD")
+          else
+            changes=$(cat RELEASE_NOTES.md)
+          fi
           jq -n \
             --arg version "$VERSION" \
-            --arg notes "$(head -n 1 <<<"$COMMIT_MESSAGE")" \
+            --arg notes "$changes" \
             --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg win_url "$url/$win" --rawfile win_sig "dist/$win.sig" \
             '{
@@ -194,6 +203,9 @@ jobs:
               platforms: {"windows-x86_64": {url: $win_url, signature: ($win_sig | rtrimstr("\n"))}}
             }' > latest.json
           cat > notes.md <<NOTES
+          **Ne değişti**
+          $changes
+
           Kurulu uygulamalar bu sürümü bir sonraki açılışta kendiliğinden kurar.
 
           **İlk kurulum, Windows 10/11 (x64)**

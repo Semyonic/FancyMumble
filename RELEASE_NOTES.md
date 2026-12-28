@@ -1,0 +1,3 @@
+- Yankı engelleme Windows'ta çok daha sağlam. Mikrofon ve hoparlör ayrı aygıtsa (örneğin USB mikrofon ve bilgisayarın kendi sesi) yankı artık geri gelmiyor.
+- Ses kartı ara sıra geciktiğinde veya ses kısa süre koptuğunda yankı engelleme baştan öğrenmek zorunda kalmıyor.
+- Daha önce Settings → Audio → Echo Cancellation'ı kapattıysan veya 27 Aralık sürümünde bir ses ayarı değiştirdiysen, bu ayarın açık olduğuna bir kez bak.
