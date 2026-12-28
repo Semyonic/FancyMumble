@@ -25,8 +25,17 @@ const FRAME: usize = 480;
 const MAX_WAITING: usize = 12_000;
 /// How long to watch before concluding that more waits than necessary, 10 s.
 const WATCH_FRAMES: u32 = 1_000;
-/// This many frames without enough played audio within a second are not bad
-/// luck any more.
+/// What the reference stays behind beyond the need, 5 ms.  Every later step back
+/// lets the echo through for up to 10 s.
+const RESERVE: f64 = 240.0;
+/// Frames until it is clear how much the output takes at a time, 0.25 s.
+const START_FRAMES: u32 = 25;
+/// More frames than any output takes at a time, 0.1 s.
+const STANDSTILL: u32 = 10;
+/// Until then [`Pace`] has noticed lost audio and said how much exactly, 0.7 s.
+const PATIENCE: u32 = 70;
+/// This many frames without enough played audio in the second after that are
+/// not bad luck any more.
 const TOO_MANY_MISSING: u32 = 10;
 /// Samples around a position that [`between`] looks at.
 const NEIGHBOURS: usize = 4;
@@ -47,8 +56,6 @@ pub(crate) struct EchoCanceller {
 #[derive(Default)]
 struct Pace {
     began: Option<Instant>,
-    /// Seconds since `began` of the last callback.
-    last: f64,
     samples: u64,
     /// When the current block ends, and its least late callback.
     block: Option<(f64, Lateness)>,
@@ -71,23 +78,20 @@ impl Pace {
     /// A callback can only be late, never early.  Of this many seconds the
     /// least late one tells the truth.
     const BLOCK: f64 = 0.25;
-    /// Nothing for this long means that the card was stopped.
-    const PAUSE: f64 = 0.25;
     /// A change by more than this is not the clock, audio was lost.
     const LOST: f64 = 0.003;
-    const LEARN: f64 = 3.0;
+    /// After this much it may be another card.
+    const STOPPED: f64 = 0.5;
+    /// Soon enough that a clock 2000 ppm off does not look like lost audio.
+    const LEARN: f64 = 1.0;
     const REMEMBER: f64 = 60.0;
     /// More than any crystal is off.
-    const MOST: f64 = 0.001;
+    const MOST: f64 = 0.002;
 
     /// Count `samples` that the card took or delivered.  Returns how many it
     /// has skipped since the last block, negative if they turned up after all.
     fn count(&mut self, now: Instant, samples: usize) -> f64 {
         let at = now.saturating_duration_since(*self.began.get_or_insert(now)).as_secs_f64();
-        if at - self.last > Self::PAUSE {
-            (self.block, self.anchor) = (None, None);
-        }
-        self.last = at;
         self.samples += samples as u64;
         let this = Lateness { at, late: at - self.samples as f64 / f64::from(RATE) };
         let Some((end, least)) = &mut self.block else {
@@ -114,6 +118,9 @@ impl Pace {
         let lost = block.late - (anchor.late + self.loses * span);
         if lost.abs() > Self::LOST {
             anchor.late += lost;
+            if lost.abs() > Self::STOPPED {
+                *anchor = block;
+            }
             self.gaps += 1;
             return lost;
         }
@@ -140,14 +147,25 @@ struct Played {
     frames: u32,
     watched: u32,
     least_spare: Option<f64>,
-    /// Frames that lacked played audio within this second, and how much at most.
-    missing: u32,
-    most_missing: f64,
+    /// Frames since the output took something.
+    idle: u32,
+    shortage: Option<Shortage>,
+}
+
+/// Frames that lack played audio although the output is running.
+#[derive(Clone, Copy)]
+struct Shortage {
+    since: u32,
+    /// How many after [`PATIENCE`], and how many samples they lacked at most.
+    frames: u32,
+    most: f64,
 }
 
 impl Played {
     fn push(&mut self, now: Instant, samples: &[f32]) {
-        self.position -= self.output.count(now, samples.len());
+        let lost = self.output.count(now, samples.len());
+        self.shift(-lost);
+        self.idle = 0;
         self.waiting.extend(samples.iter().map(|s| if s.is_finite() { *s } else { 0.0 }));
         let excess = self.waiting.len().saturating_sub(MAX_WAITING);
         self.forget(excess);
@@ -164,7 +182,8 @@ impl Played {
     /// the microphone.  So a sound card that asks for more a little late
     /// leaves a gap, and what arrives afterwards still belongs where it does.
     fn next_frame(&mut self, now: Instant) -> [f32; FRAME] {
-        self.position += self.microphone.count(now, FRAME);
+        let lost = self.microphone.count(now, FRAME);
+        self.shift(lost);
         let step = 1.0 + self.microphone.loses - self.output.loses;
         let length = FRAME as f64 * step;
         self.keep_distance(self.waiting.len() as f64 - (self.position + length + NEIGHBOURS as f64));
@@ -178,22 +197,40 @@ impl Played {
         frame
     }
 
-    /// Move the position only if there is too little or too much for good.
+    /// Follow a card that has lost this many samples.
+    fn shift(&mut self, samples: f64) {
+        if samples != 0.0 {
+            self.position += samples;
+            self.restart_watch();
+        }
+    }
+
+    /// Move the position if there is too little or too much for good, for a
+    /// reason that [`Pace`] does not see.
     fn keep_distance(&mut self, spare: f64) {
         self.frames = self.frames.saturating_add(1);
         self.watched += 1;
         self.least_spare = Some(self.least_spare.map_or(spare, |least| least.min(spare)));
-        if spare < 0.0 {
-            self.missing += 1;
-            self.most_missing = self.most_missing.max(-spare);
-            // During the first second it is still open how much is needed.
-            if self.frames < 100 || self.missing >= TOO_MANY_MISSING {
-                self.position -= self.most_missing + 96.0;
+        self.idle = self.idle.saturating_add(1);
+        if self.idle > STANDSTILL {
+            // Nothing can be said about what will be missing.
+            self.shortage = None;
+        } else if spare < 0.0 && self.frames < START_FRAMES {
+            self.position += spare - RESERVE;
+            self.restart_watch();
+        } else if spare < 0.0 {
+            let shortage = self.shortage.get_or_insert(Shortage { since: self.frames, frames: 0, most: 0.0 });
+            if self.frames - shortage.since > PATIENCE {
+                shortage.frames += 1;
+                shortage.most = shortage.most.max(-spare);
+            }
+            if shortage.frames >= TOO_MANY_MISSING {
+                self.position -= shortage.most + RESERVE;
                 self.restart_watch();
             }
         }
-        if self.watched.is_multiple_of(100) {
-            (self.missing, self.most_missing) = (0, 0.0);
+        if self.shortage.is_some_and(|shortage| self.frames - shortage.since > PATIENCE + 100) {
+            self.shortage = None;
         }
         if self.watched >= WATCH_FRAMES {
             let frame = FRAME as f64;
@@ -207,13 +244,16 @@ impl Played {
     fn restart_watch(&mut self) {
         self.watched = 0;
         self.least_spare = None;
-        (self.missing, self.most_missing) = (0, 0.0);
+        self.shortage = None;
     }
 
     /// Forget what was played, but not the clocks.
     fn restart(&mut self) {
         let clock = |pace: &Pace| Pace { loses: pace.loses, ..Pace::default() };
-        *self = Self { output: clock(&self.output), microphone: clock(&self.microphone), ..Self::default() };
+        // Keep the memory: the thread that fills it must not wait for more.
+        let mut waiting = std::mem::take(&mut self.waiting);
+        waiting.clear();
+        *self = Self { waiting, output: clock(&self.output), microphone: clock(&self.microphone), ..Self::default() };
     }
 }
 
@@ -342,14 +382,16 @@ impl EchoFilter {
 impl Drop for EchoFilter {
     fn drop(&mut self) {
         let _ = self.shared.listeners.fetch_sub(1, Ordering::Relaxed);
-        let played = self.shared.played.lock().unwrap_or_else(PoisonError::into_inner);
+        // Not while holding the lock, the output callback waits for it.
+        let clocks = {
+            let played = self.shared.played.lock().unwrap_or_else(PoisonError::into_inner);
+            let clock = |pace: &Pace| (pace.loses * -1e6, pace.gaps);
+            (played.frames / 100, clock(&played.output), clock(&played.microphone))
+        };
+        let (seconds, (output, output_gaps), (microphone, microphone_gaps)) = clocks;
         tracing::info!(
-            "echo cancellation: over {} s the output clock was {:+.0} ppm off with {} gaps, the microphone clock {:+.0} ppm with {} gaps",
-            played.frames / 100,
-            played.output.loses * -1e6,
-            played.output.gaps,
-            played.microphone.loses * -1e6,
-            played.microphone.gaps,
+            "echo cancellation: {seconds} s, output clock {output:+.0} ppm with {output_gaps} gaps, \
+             microphone clock {microphone:+.0} ppm with {microphone_gaps} gaps"
         );
     }
 }
@@ -488,6 +530,22 @@ mod tests {
     }
 
     #[test]
+    fn a_sound_card_that_stops_for_a_moment_is_followed() {
+        // It plays nothing for this long after 8 s, and everything later than planned.
+        for (stop, late) in [(0.15, (|at| if at < 8.0 { 0.0 } else { 0.15 }) as fn(f64) -> f64), (1.5, |at| if at < 8.0 { 0.0 } else { 1.5 })] {
+            let echo = |played: &[f32]| {
+                let (mut echo, end) = (echo_of(played), played.len());
+                let (from, stop) = (8 * 48_000, (stop * 48_000.0) as usize);
+                echo.copy_within(from..end - stop, from + stop);
+                echo[from..from + stop].fill(0.0);
+                echo
+            };
+            let removed = removed(18, 13, echo, &Cards { late, ..CARDS });
+            assert!(removed > 35.0, "{stop} s: only {removed:.0} dB");
+        }
+    }
+
+    #[test]
     fn a_microphone_that_opens_slowly_or_loses_audio_is_followed() {
         let opened_late = removed(12, 8, echo_of, &Cards { burst: 1_114, lost: |n| n < 30, ..CARDS });
         assert!(opened_late > 25.0, "opened late: only {opened_late:.0} dB");
@@ -541,7 +599,7 @@ mod tests {
 
     #[test]
     fn the_clock_of_a_sound_card_is_measured_in_spite_of_late_callbacks() {
-        for ppm in [-150.0, 0.0, 40.0] {
+        for ppm in [-1_500.0, -150.0, 0.0, 40.0, 900.0] {
             let (pace, lost) = paced(ppm, 0..12_000, |n| f64::from(n * 7 % 11) * 0.0008);
             assert!((pace.loses * 1e6 + ppm).abs() < 5.0, "{ppm} ppm measured as {:.0}", -pace.loses * 1e6);
             assert_eq!(lost, 0.0);
