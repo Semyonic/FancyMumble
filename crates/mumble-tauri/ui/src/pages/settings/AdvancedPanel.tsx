@@ -30,7 +30,7 @@ export function AdvancedPanel({
   terminalLogging,
   autoZipLogs,
   autoReconnect,
-  autoUpdateOnStartup,
+  autoInstallUpdates,
   persistDms,
   showDisconnectWarning,
   onToggleMode,
@@ -53,7 +53,7 @@ export function AdvancedPanel({
   terminalLogging: boolean;
   autoZipLogs: boolean;
   autoReconnect: boolean;
-  autoUpdateOnStartup: boolean;
+  autoInstallUpdates: boolean;
   persistDms: boolean;
   showDisconnectWarning: boolean;
   onToggleMode: () => void;
@@ -274,7 +274,7 @@ export function AdvancedPanel({
             <p className={styles.fieldHint}>{t("advanced.autoUpdateHint")}</p>
           </div>
           <Toggle
-            checked={autoUpdateOnStartup}
+            checked={autoInstallUpdates}
             onChange={onToggleAutoUpdate}
           />
         </div>

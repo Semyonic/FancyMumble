@@ -191,7 +191,7 @@ function MainApp() {
       const logLevel = prefs.logLevel ?? (prefs.debugLogging ? "debug" : "info");
       invoke("set_log_level", { filter: logLevel }).catch(() => undefined);
       // Inform the Rust updater whether to auto-install on startup.
-      invoke("updater_set_auto_install", { enabled: prefs.autoUpdateOnStartup ?? false })
+      invoke("updater_set_auto_install", { enabled: prefs.autoInstallUpdates ?? true })
         .catch(() => undefined);
       // Inform the Rust updater of the version (if any) the user chose to skip.
       invoke("updater_set_skipped_version", { version: prefs.skippedUpdateVersion ?? null })

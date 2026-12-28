@@ -642,8 +642,8 @@ export interface UserPreferences {
   /** When true, automatically retry connecting after an unexpected disconnect. */
   autoReconnect?: boolean;
   /** When true, app updates are downloaded and installed automatically on
-   *  startup automatically. When false, the user is prompted. */
-  autoUpdateOnStartup?: boolean;
+   *  startup. When false, the user is asked first. */
+  autoInstallUpdates?: boolean;
   /** Version string the user chose to skip in the updater bootstrapper.
    *  Updates matching this version are silently ignored on startup. */
   skippedUpdateVersion?: string | null;

@@ -158,7 +158,7 @@ export default function SettingsPage() {
   const [enableExternalEmbeds, setEnableExternalEmbeds] = useState(false);
   const [streamerMode, setStreamerMode] = useState(false);
   const [autoReconnect, setAutoReconnect] = useState(false);
-  const [autoUpdateOnStartup, setAutoUpdateOnStartup] = useState(false);
+  const [autoInstallUpdates, setAutoInstallUpdates] = useState(true);
   const [persistDms, setPersistDms] = useState(false);
   const [showDisconnectWarning, setShowDisconnectWarning] = useState(true);
   const [logLevel, setLogLevel] = useState<string>("info");
@@ -211,7 +211,7 @@ export default function SettingsPage() {
         setEnableExternalEmbeds(prefs.enableExternalEmbeds ?? false);
         setStreamerMode(prefs.streamerMode ?? false);
         setAutoReconnect(prefs.autoReconnect ?? false);
-        setAutoUpdateOnStartup(prefs.autoUpdateOnStartup ?? false);
+        setAutoInstallUpdates(prefs.autoInstallUpdates ?? true);
         setPersistDms(prefs.persistDms ?? false);
         setShowDisconnectWarning(prefs.showDisconnectWarning ?? true);
         setLogLevel(prefs.logLevel ?? (prefs.debugLogging ? "debug" : "info"));
@@ -528,9 +528,9 @@ export default function SettingsPage() {
   }, []);
 
   const handleToggleAutoUpdate = useCallback(() => {
-    setAutoUpdateOnStartup((prev) => {
+    setAutoInstallUpdates((prev) => {
       const next = !prev;
-      updatePreferences({ autoUpdateOnStartup: next });
+      updatePreferences({ autoInstallUpdates: next });
       invoke("updater_set_auto_install", { enabled: next }).catch(() => undefined);
       return next;
     });
@@ -809,7 +809,7 @@ export default function SettingsPage() {
               terminalLogging={terminalLogging}
               autoZipLogs={autoZipLogs}
               autoReconnect={autoReconnect}
-              autoUpdateOnStartup={autoUpdateOnStartup}
+              autoInstallUpdates={autoInstallUpdates}
               persistDms={persistDms}
               showDisconnectWarning={showDisconnectWarning}
               onToggleMode={handleToggleMode}

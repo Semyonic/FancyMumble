@@ -40,7 +40,7 @@ const DEFAULTS: UserPreferences = {
   enableExternalEmbeds: false,
   streamerMode: false,
   autoReconnect: false,
-  autoUpdateOnStartup: false,
+  autoInstallUpdates: true,
   skippedUpdateVersion: null,
   persistDms: false,
   hideEmptyChannels: false,

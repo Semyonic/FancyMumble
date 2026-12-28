@@ -9,7 +9,6 @@ use std::sync::{
 use tauri_plugin_updater::Update;
 
 /// Shared state managed by Tauri ([`tauri::Manager::manage`]).
-#[derive(Default)]
 pub(crate) struct UpdaterState {
     pub(crate) pending: Mutex<Option<Update>>,
     /// When true, the bootstrapper window opens with `?auto=1` and starts
@@ -18,6 +17,16 @@ pub(crate) struct UpdaterState {
     /// Version string the user chose to skip. Updates matching this
     /// version are silently ignored on the next startup check.
     pub(crate) skipped_version: Mutex<Option<String>>,
+}
+
+impl Default for UpdaterState {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::default(),
+            auto_install: AtomicBool::new(true),
+            skipped_version: Mutex::default(),
+        }
+    }
 }
 
 impl UpdaterState {

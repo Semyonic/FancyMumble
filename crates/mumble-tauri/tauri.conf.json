@@ -40,9 +40,9 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdCODZEMTk5QTVCRDM4MzEKUldReE9MMmxtZEdHZS90QmRQbGZZMHZqL01oeUhDekx5SUMwY08yc1N6aC84RE1LSVR6aTRJRFYK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk1RTgzMURGQjlDQjlGQUIKUldTcm44dTUzekhvbFNROXZ3M3kvcHFsWG1xZ1hZRDZ1RTBNMXBqRHlvR3hNSm1telJRSm9xZC8K",
       "endpoints": [
-        "https://github.com/Fancy-Mumble/FancyMumbleNext/releases/latest/download/latest.json"
+        "https://github.com/Semyonic/FancyMumble/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "quiet"

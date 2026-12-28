@@ -1,5 +1,10 @@
-# Windows build of the fork: unit tests plus an unsigned installer as artifact.
-name: Windows installer
+# Builds, signs and publishes the fork for Windows and macOS.  Installed apps
+# find the release on their next start and update themselves, so every push here
+# reaches them once the tests pass.
+#
+# Do not rename this file: the version comes from github.run_number, which starts
+# over with a new file, and apps do not install a lower version.
+name: Release
 
 on:
   push:
@@ -23,6 +28,21 @@ env:
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: version
+        env:
+          BUILD: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          base=$(jq -er '.version' crates/mumble-tauri/tauri.conf.json | cut -d. -f1,2)
+          echo "version=$base.$BUILD" | tee -a "$GITHUB_OUTPUT"
+
   test:
     name: Tests (Windows)
     runs-on: windows-latest
@@ -66,6 +86,7 @@ jobs:
 
   installer:
     name: Installer (x64)
+    needs: version
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -101,58 +122,189 @@ jobs:
         with:
           tool: tauri-cli
 
-      # Empty updater endpoints: an upstream release must not replace this
-      # build, it does not contain the fork's voice fixes.
       - name: Build installer
         working-directory: crates/mumble-tauri
         shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.FORK_UPDATER_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.FORK_UPDATER_KEY_PASSWORD }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: >-
           cargo tauri build --bundles nsis
-          --config '{"bundle":{"createUpdaterArtifacts":false,"resources":["signal-bridge/*.dll"]},"plugins":{"updater":{"endpoints":[]}}}'
+          --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":true,\"resources\":[\"signal-bridge/*.dll\"]}}"
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: fancymumble-windows-x64
-          path: target/release/bundle/nsis/*.exe
+          name: windows
+          path: |
+            target/release/bundle/nsis/*-setup.exe
+            target/release/bundle/nsis/*-setup.exe.sig
           if-no-files-found: error
           retention-days: 14
 
-  # Only runs when the tests and the installer build both passed.
+  mac:
+    name: App (macOS arm64)
+    needs: version
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      # SHA-1 of the self-signed certificate.  macOS ties the microphone
+      # permission to it: with another certificate everybody is asked again.
+      SIGNING_IDENTITY: 2A84114FE313158F7946AB4F95D90B89A1C14F44
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mac-app
+          workspaces: |
+            .
+            crates/signal-bridge
+
+      - name: Install protoc
+        run: brew install protobuf
+
+      - name: Install Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/mumble-tauri/ui/package-lock.json
+
+      - name: Install npm dependencies
+        working-directory: crates/mumble-tauri/ui
+        run: npm ci
+
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
+
+      - name: Import signing certificate
+        env:
+          CERTIFICATE: ${{ secrets.FORK_MAC_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.FORK_MAC_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/build.keychain-db"
+          password=$(openssl rand -hex 16)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          base64 --decode <<<"$CERTIFICATE" > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          # codesign only finds an untrusted certificate through this list.
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+
+      - name: Build app
+        working-directory: crates/mumble-tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.FORK_UPDATER_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.FORK_UPDATER_KEY_PASSWORD }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: >-
+          cargo tauri build --bundles app
+          --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":true,\"macOS\":{\"signingIdentity\":\"$SIGNING_IDENTITY\"}}}"
+
+      - name: Check signature and name the archive
+        working-directory: target/release/bundle/macos
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          codesign --verify --deep --strict FancyMumble.app
+          leaf=$(tr '[:upper:]' '[:lower:]' <<<"$SIGNING_IDENTITY")
+          codesign --verify -R "=identifier \"com.fancymumble.app\" and certificate leaf = H\"$leaf\"" FancyMumble.app
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' FancyMumble.app/Contents/Info.plist)" = "$VERSION"
+          mv FancyMumble.app.tar.gz "FancyMumble_${VERSION}_aarch64.app.tar.gz"
+          mv FancyMumble.app.tar.gz.sig "FancyMumble_${VERSION}_aarch64.app.tar.gz.sig"
+
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: target/release/bundle/macos/FancyMumble_*
+          if-no-files-found: error
+          retention-days: 14
+
+  # Only runs when the tests and both builds passed.
   release:
     name: Publish release
-    needs: [test, installer]
+    needs: [version, test, installer, mac]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download installer
+      - uses: actions/checkout@v6
+
+      - name: Download builds
         uses: actions/download-artifact@v4
         with:
-          name: fancymumble-windows-x64
           path: dist
+          merge-multiple: true
+
+      - name: Install minisign
+        run: sudo apt-get update -q && sudo apt-get install -yq minisign
+
+      # A file that installed apps would refuse must not be announced to them.
+      - name: Check update signatures
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          key=$(jq -er '.plugins.updater.pubkey' ../crates/mumble-tauri/tauri.conf.json | base64 --decode | tail -n 1)
+          for file in *-setup.exe *.app.tar.gz; do
+            base64 --decode "$file.sig" > "$RUNNER_TEMP/minisig"
+            minisign -Vm "$file" -x "$RUNNER_TEMP/minisig" -P "$key"
+          done
 
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          BUILD: ${{ github.run_number }}
+          VERSION: ${{ needs.version.outputs.version }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           set -euo pipefail
-          file=$(ls dist/*.exe)
-          version=$(basename "$file" | sed -E 's/^FancyMumble_([0-9.]+)_.*/\1/')
+          tag="v$VERSION"
+          url="https://github.com/$GH_REPO/releases/download/$tag"
+          win=$(cd dist; ls ./*-setup.exe | xargs basename)
+          mac=$(cd dist; ls ./*.app.tar.gz | xargs basename)
+          jq -n \
+            --arg version "$VERSION" \
+            --arg notes "$(head -n 1 <<<"$COMMIT_MESSAGE")" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg win_url "$url/$win" --rawfile win_sig "dist/$win.sig" \
+            --arg mac_url "$url/$mac" --rawfile mac_sig "dist/$mac.sig" \
+            '{
+              version: $version, notes: $notes, pub_date: $date,
+              platforms: {
+                "windows-x86_64": {url: $win_url, signature: ($win_sig | rtrimstr("\n"))},
+                "darwin-aarch64": {url: $mac_url, signature: ($mac_sig | rtrimstr("\n"))}
+              }
+            }' > latest.json
           cat > notes.md <<NOTES
-          Windows 10/11 (x64) kurulum dosyası.
+          Kurulu uygulamalar bu sürümü bir sonraki açılışta kendiliğinden kurar.
 
-          **Kurulum**
-          1. FancyMumble açıksa kapat, sonra \`$(basename "$file")\` dosyasını çalıştır.
-          2. "Bilinmeyen yayıncı" uyarısı çıkarsa: Ek bilgi → Yine de çalıştır. Dosya imzasızdır.
-          3. Ayarlar → Ses: 320 kb/s, 20 ms, "TCP'yi zorla" kapalı.
+          **İlk kurulum, Windows 10/11 (x64)**
+          1. FancyMumble açıksa kapat, sonra \`$win\` dosyasını çalıştır.
+          2. "Bilinmeyen yayıncı" uyarısı çıkarsa: Ek bilgi → Yine de çalıştır.
 
-          Bu sürüm kendiliğinden güncellenmez.
+          **İlk kurulum, Mac (Apple Silicon)**
+          1. \`$mac\` dosyasını aç, FancyMumble'ı Uygulamalar klasörüne taşı.
+          2. macOS engellerse: Sistem Ayarları → Gizlilik ve Güvenlik → Yine de Aç.
 
-          SHA-256: \`$(sha256sum "$file" | cut -d' ' -f1)\`
+          SHA-256
+          \`\`\`
+          $(cd dist; sha256sum "$win" "$mac")
+          \`\`\`
           NOTES
-          gh release create "v${version}-fork.${BUILD}" "$file" \
+          gh release create "$tag" "dist/$win" "dist/$mac" latest.json \
             --target "$GITHUB_SHA" --latest \
-            --title "FancyMumble ${version} (build ${BUILD})" --notes-file notes.md
+            --title "FancyMumble $VERSION" --notes-file notes.md

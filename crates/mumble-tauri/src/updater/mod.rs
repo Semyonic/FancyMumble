@@ -22,7 +22,13 @@ mod window;
 pub(crate) use manager::UpdaterState;
 pub(crate) use window::{show_main_window, MAIN_WINDOW_LABEL, UPDATER_WINDOW_LABEL};
 
+use std::time::Duration;
+
 use tauri::{Manager, Wry};
+
+/// The main window stays hidden during the startup check, so a network that
+/// does not answer must not keep the app from opening.
+const STARTUP_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Register the `updater` and `process` Tauri plugins on the builder.
 ///
@@ -69,7 +75,7 @@ fn load_persisted_prefs(app: &tauri::AppHandle) {
         return;
     };
     let prefs = json.get("preferences").unwrap_or(&json);
-    if let Some(b) = prefs.get("autoUpdateOnStartup").and_then(serde_json::Value::as_bool) {
+    if let Some(b) = prefs.get("autoInstallUpdates").and_then(serde_json::Value::as_bool) {
         state.set_auto_install(b);
         tracing::info!("Updater: auto-install on startup = {b}");
     }
@@ -88,8 +94,11 @@ fn spawn_startup_check(app: tauri::AppHandle) {
         // Tiny delay so the main webview has a chance to register its
         // `updater_set_auto_install` and `updater_set_skipped_version`
         // preferences before we open the window.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        match commands::run_check(&app).await {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let check = tokio::time::timeout(STARTUP_CHECK_TIMEOUT, commands::run_check(&app))
+            .await
+            .unwrap_or_else(|_| Err("no answer in time".into()));
+        match check {
             Ok(true) => {
                 let auto = app
                     .try_state::<UpdaterState>()
@@ -121,6 +130,17 @@ mod tests {
         let start = workflow.find("--config '").unwrap() + "--config '".len();
         let end = start + workflow[start..].find('\'').unwrap();
         serde_json::from_str(&workflow[start..end]).unwrap()
+    }
+
+    /// Builds of this fork have to find each other, not upstream's releases.
+    #[test]
+    fn updates_come_from_this_fork() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
+        let endpoints = config["plugins"]["updater"]["endpoints"].as_array().unwrap();
+        assert_eq!(endpoints.len(), 1);
+        let endpoint = endpoints[0].as_str().unwrap();
+        assert!(endpoint.starts_with("https://github.com/Semyonic/FancyMumble/"), "{endpoint}");
     }
 
     /// Spec 7: Deck builds must not offer upstream releases through the
